@@ -1,7 +1,9 @@
 // Offline cache for the rotation test page.
-var VERSION = 'v5';
+// Network first (so updates arrive while online), cached copy when the network is down or slow.
+var VERSION = 'v6';
 var CACHE = 'rotation-' + VERSION;
 var PAGE_URLS = ['./', './index.html'];
+var NET_TIMEOUT_MS = 4000;
 
 self.addEventListener('install', function (e) {
   e.waitUntil(
@@ -34,32 +36,30 @@ function fromCache(req) {
   });
 }
 
-// Cache first: the page comes from the player's own storage instantly (no network wait),
-// and a fresh copy is fetched in the background for the next load.
-function refresh(req) {
-  return fetch(req).then(function (res) {
-    if (res && res.ok) {
-      var copy = res.clone();
-      caches.open(CACHE).then(function (c) {
-        var u = new URL(req.url); u.search = '';
-        c.put(u.toString(), copy);
-      });
-    }
-    return res;
-  });
-}
-
 self.addEventListener('fetch', function (e) {
   var req = e.request;
   if (req.method !== 'GET' || !isPage(req)) return; // only the page itself is handled
-  e.respondWith(fromCache(req).then(function (cached) {
-    if (cached) {
-      e.waitUntil(refresh(req)['catch'](function () {}));
-      return cached;
-    }
-    return refresh(req)['catch'](function () {
-      return new Response('<h1 style="color:#fff;background:#000">offline, no cached copy</h1>',
-        { headers: { 'Content-Type': 'text/html' } });
+  e.respondWith(new Promise(function (resolve) {
+    var done = false;
+    function finish(r) { if (!done && r) { done = true; resolve(r); } }
+    var timer = setTimeout(function () { fromCache(req).then(finish); }, NET_TIMEOUT_MS);
+    fetch(req).then(function (res) {
+      if (res && res.ok) {
+        var copy = res.clone();
+        caches.open(CACHE).then(function (c) {
+          var u = new URL(req.url); u.search = '';
+          c.put(u.toString(), copy);
+        });
+        clearTimeout(timer); finish(res);
+      } else {
+        fromCache(req).then(function (r) { clearTimeout(timer); finish(r || res); });
+      }
+    }).catch(function () {
+      fromCache(req).then(function (r) {
+        clearTimeout(timer);
+        finish(r || new Response('<h1 style="color:#fff;background:#000">offline, no cached copy</h1>',
+          { headers: { 'Content-Type': 'text/html' } }));
+      });
     });
   }));
 });

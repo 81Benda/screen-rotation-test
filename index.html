@@ -16,7 +16,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
 </head>
 <body>
 <div id="stage">
-  <video id="vid" class="layer" muted playsinline webkit-playsinline preload="auto" loop></video>
+  <video id="vid" class="layer" poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" muted playsinline webkit-playsinline preload="auto" loop></video>
   <img id="img" class="layer" alt="">
 </div>
 <div id="dbg"></div>
@@ -111,16 +111,29 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   function show(idx){
     if(idx===cur)return; cur=idx; switches++;
     if(idx===0){
+      // keep whatever is on screen until the video has a real frame, so the
+      // browser's default "play" placeholder is never visible
+      pendingVid=true; pendingSince=new Date().getTime();
       try{vid.currentTime=0;}catch(e){}
       var p=vid.play(); if(p&&p['catch'])p['catch'](function(e){log('play() rejected: '+(e&&e.name),true);});
-      vid.className='layer on'; img.className='layer';
       lastVT=-1;
     }else{
+      pendingVid=false;
       img.className='layer on'; vid.className='layer';
       try{vid.pause();}catch(e){}
     }
     renderTag();
   }
+  var pendingVid=false,pendingSince=0;
+  function revealVideo(){
+    if(!pendingVid||cur!==0)return;
+    if(vid.currentTime>0.05&&!vid.paused&&!vid.seeking&&vid.readyState>=2){
+      pendingVid=false; vid.className='layer on'; img.className='layer';
+      var ms=new Date().getTime()-pendingSince; if(ms>700)log('video shown after '+ms+'ms');
+    }
+  }
+  vid.addEventListener('timeupdate',revealVideo,false);
+  vid.addEventListener('playing',revealVideo,false);
   function renderTag(){
     var ok=offlineReady();
     tag.innerHTML=(cur===0?'A: VIDEO':'B: IMAGE')+' #'+switches+
@@ -132,7 +145,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     return Math.floor(now/DUR)%2;
   }
   function tick(){
-    show(slotIndex());
+    show(slotIndex()); revealVideo();
     if(cur===0){ // stall detector: video time must advance while visible
       var vt=vid.currentTime;
       if(lastVT>=0&&vt===lastVT&&!vid.paused){stallCount++; if(stallCount===3)log('video frozen at '+vt.toFixed(2)+'s',true);}else stallCount=0;
@@ -142,7 +155,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   }
   function render(){
     var el=Math.floor((new Date().getTime()-t0)/1000),h=Math.floor(el/3600),m=Math.floor(el%3600/60),s=el%60;
-    var html='ROTATION TEST v2  slot '+DUR/1000+'s  sync='+(SYNC?1:0)+'\n'+
+    var html='ROTATION TEST v3  slot '+DUR/1000+'s  sync='+(SYNC?1:0)+'\n'+
       'window '+window.innerWidth+'x'+window.innerHeight+'  screen '+screen.width+'x'+screen.height+'  dpr '+(window.devicePixelRatio||1)+'\n'+
       'uptime '+h+'h'+(m<10?'0':'')+m+'m'+(s<10?'0':'')+s+'s  switches '+switches+'  errors '+errCount+'\n'+
       'video t='+vid.currentTime.toFixed(1)+' ready='+vid.readyState+' paused='+vid.paused+'\n'+

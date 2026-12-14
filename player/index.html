@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Player</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000;cursor:none}
+#stage{position:absolute;left:0;top:0;right:0;bottom:0;background:#000}
+.layer{position:absolute;left:0;top:0;width:100%;height:100%;visibility:hidden;object-fit:contain;-o-object-fit:contain;background:#000}
+.fit-cover .layer{object-fit:cover;-o-object-fit:cover}
+.fit-fill .layer{object-fit:fill;-o-object-fit:fill}
+.layer.on{visibility:visible}
+#dbg{position:absolute;left:0;top:0;max-width:100%;box-sizing:border-box;padding:4px 6px;background:rgba(0,0,0,.72);color:#0f0;font:11px/1.35 monospace;white-space:pre-wrap;word-break:break-all;z-index:9;pointer-events:none;display:none}
+#dbg .e{color:#f55}
+#msg{position:absolute;left:0;right:0;top:45%;text-align:center;color:#555;font:16px sans-serif;display:none}
+</style>
+</head>
+<body>
+<div id="stage">
+  <img id="imgA" class="layer" alt="">
+  <img id="imgB" class="layer" alt="">
+  <video id="vid" class="layer" poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" muted playsinline webkit-playsinline preload="auto"></video>
+  <div id="msg"></div>
+</div>
+<div id="dbg"></div>
+<script src="../config.js"></script>
+<script src="player.js"></script>
+</body>
+</html>

@@ -1,0 +1,53 @@
+:root{--bg:#f6f7f9;--card:#fff;--line:#e3e6ea;--text:#1d2329;--muted:#6b7480;--accent:#1f6feb;--ok:#1a7f37;--warn:#b35900;--bad:#cf222e}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Arial,sans-serif;background:var(--bg);color:var(--text)}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;background:#14181d;color:#fff;position:sticky;top:0;z-index:5}
+.brand{font-weight:700}
+.top nav{display:flex;gap:14px;align-items:center}
+.top a{color:#cfd6de;text-decoration:none}.top a.on{color:#fff;font-weight:600}
+main{max-width:1100px;margin:0 auto;padding:16px}
+h1{font-size:22px;margin:4px 0 12px}h2{font-size:18px;margin:22px 0 10px}
+.muted{color:var(--muted)}.small{font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.spacer{flex:1}
+button,.btn{font:inherit;border:1px solid var(--line);background:#fff;border-radius:8px;padding:6px 12px;cursor:pointer;color:var(--text);text-decoration:none;display:inline-block}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.danger{color:var(--bad)}
+button.link{border:0;background:none;color:#cfd6de;padding:0}
+button:disabled{opacity:.5;cursor:default}
+input,select{font:inherit;border:1px solid var(--line);border-radius:8px;padding:6px 8px;background:#fff;max-width:100%}
+input[type=number]{width:80px}
+label.f{display:flex;flex-direction:column;gap:3px;font-size:13px;color:var(--muted)}
+.slot{border-inline-start:4px solid var(--accent)}
+.slot.off{opacity:.6;border-inline-start-color:#aaa}
+.slot-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+.pos{font-weight:700;font-size:18px;min-width:34px}
+.cr{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--line)}
+.cr.off{opacity:.55}
+.thumb{width:72px;height:72px;object-fit:contain;background:#111;border-radius:6px;flex:none}
+.cr .body{flex:1;min-width:0}
+.cr .name{font-weight:600;word-break:break-all}
+.tag{display:inline-block;font-size:12px;padding:1px 7px;border-radius:10px;background:#eef1f4;color:var(--muted);margin-inline-end:4px}
+.tag.ok{background:#dafbe1;color:var(--ok)}.tag.warn{background:#fff1e0;color:var(--warn)}.tag.bad{background:#ffebe9;color:var(--bad)}
+.warn{color:var(--warn)}.bad{color:var(--bad)}.ok{color:var(--ok)}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#aaa;margin-inline-end:6px}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}
+table{width:100%;border-collapse:collapse;background:#fff}
+th,td{text-align:start;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:13px;color:var(--muted);font-weight:600}
+.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px}
+.preview{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px}
+.pv{flex:none;width:96px;text-align:center;font-size:12px}
+.pv img{width:96px;height:96px;object-fit:contain;background:#111;border-radius:6px;display:block}
+.pv .t{color:var(--muted)}
+.drop{border:2px dashed var(--line);border-radius:8px;padding:10px;text-align:center;color:var(--muted);margin-top:8px}
+.drop.hover{border-color:var(--accent);color:var(--accent)}
+#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#14181d;color:#fff;padding:10px 16px;border-radius:8px;z-index:20;max-width:90vw}
+dialog{border:1px solid var(--line);border-radius:12px;padding:18px;max-width:420px;width:92vw}
+dialog form{display:flex;flex-direction:column;gap:10px}
+code.url{direction:ltr;display:block;background:#f0f2f4;padding:6px 8px;border-radius:6px;font-size:12px;word-break:break-all;text-align:left}
+.login{max-width:360px;margin:40px auto}
+.login form{display:flex;flex-direction:column;gap:10px}
+@media (max-width:600px){main{padding:10px}.thumb{width:56px;height:56px}}

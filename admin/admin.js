@@ -74,28 +74,43 @@ function weightedSeq(list) {
   }
   return seq;
 }
+// How long a creative stays on screen (same rule as player_schedule in db/schema.sql).
+const playSecs = (c, group) => Math.max(1, Number(c.play_seconds) || (c.kind === 'video' && c.duration > 0 ? Number(c.duration) : group.slot_seconds || 10));
+
 function planner(group, slots, creatives) {
-  const len = Math.max(3, group.slot_seconds || 10) * 1000;
+  const gcd = (a, b) => { while (b) [a, b] = [b, a % b]; return a; };
+  const ms = (c) => Math.max(1000, Math.round(playSecs(c, group) * 1000));
+  const choice = (a, loop) => (a.list.length === 1 ? 0 : a.seq ? a.seq[loop % a.seq.length] : loop % a.list.length);
   const byDay = {};
-  function active(day) {
+  function cycle(day) {
     if (byDay[day]) return byDay[day];
-    const out = [];
+    const act = [];
     for (const s of slots) {
       if (!s.enabled) continue;
-      const list = creatives.filter((c) => c.slot_id === s.id && c.enabled && !(c.start_date && c.start_date > day) && !(c.end_date && c.end_date < day)
-          && !(c.kind === 'video' && c.duration > group.slot_seconds + 0.3 && !c.allow_long))
+      const list = creatives.filter((c) => c.slot_id === s.id && c.enabled && !(c.start_date && c.start_date > day) && !(c.end_date && c.end_date < day))
         .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id < b.id ? -1 : 1));
-      if (list.length) out.push({ slot: s, list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
+      if (list.length) act.push({ slot: s, list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
     }
-    return (byDay[day] = out);
+    let P = 1, D = 0;
+    const starts = [0];
+    for (const a of act) { const L = a.seq ? a.seq.length : a.list.length; P = Math.min(2000, (P / gcd(P, L)) * L); }
+    if (act.length) for (let k = 0; k < P; k++) { for (const a of act) D += ms(a.list[choice(a, k)]); starts.push(D); }
+    return (byDay[day] = { act, P, D, starts });
   }
-  return (ms) => {
-    const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date(ms));
-    const act = active(day);
-    if (!act.length) return null;
-    const g = Math.floor(ms / len), n = act.length, pos = g % n, loop = Math.floor(g / n), a = act[pos];
-    const idx = a.list.length === 1 ? 0 : a.seq ? a.seq[loop % a.seq.length] : loop % a.list.length;
-    return { start: g * len, len, n, pos, loop, slot: a.slot, creative: a.list[idx] };
+  return (t) => {
+    const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date(t));
+    const cyc = cycle(day);
+    if (!cyc.act.length) return null;
+    const g = Math.floor(t / cyc.D), r = t - g * cyc.D;
+    let lo = 0, hi = cyc.P - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (cyc.starts[mid] <= r) lo = mid; else hi = mid - 1; }
+    let st = g * cyc.D + cyc.starts[lo];
+    for (let pos = 0; pos < cyc.act.length; pos++) {
+      const a = cyc.act[pos], c = a.list[choice(a, lo)], d = ms(c);
+      if (t < st + d || pos === cyc.act.length - 1) return { start: st, end: st + d, n: cyc.act.length, pos, loopMs: cyc.starts[lo + 1] - cyc.starts[lo], slot: a.slot, creative: c };
+      st += d;
+    }
+    return null;
   };
 }
 
@@ -196,13 +211,13 @@ async function groupsPage() {
       const live = c.data.filter((x) => slotIds.has(x.slot_id) && x.enabled && !(x.end_date && x.end_date < today)).length;
       return h`<a class="card" style="text-decoration:none;color:inherit" href="#/group/${grp.id}">
         <div style="font-weight:700;font-size:17px">${esc(grp.name)}</div>
-        <div class="small muted">${slots.length} סלוטים · ${live} קריאייטיבים · סלוט ${grp.slot_seconds} שניות</div>
+        <div class="small muted">${slots.length} סלוטים · ${live} קריאייטיבים · תמונה ${grp.slot_seconds} שניות</div>
         <div class="small"><span class="dot ${scr.length ? (online === scr.length ? 'ok' : 'warn') : ''}"></span>${online}/${scr.length} מסכים מחוברים</div></a>`;
     }).join('') || '<p class="muted">אין עדיין קבוצות. התחל ב"קבוצה חדשה".</p>'}</div>`;
   $('#addg').onclick = async () => {
     const f = await formDialog('קבוצה חדשה', [
       { name: 'name', label: 'שם (למשל מלחה טוטמים)', required: true },
-      { name: 'slot_seconds', label: 'אורך סלוט בשניות', type: 'number', value: 10, min: 3, max: 120 },
+      { name: 'slot_seconds', label: 'זמן ברירת מחדל לתמונה (שניות)', type: 'number', value: 10, min: 2, max: 300 },
       { name: 'fit', label: 'התאמת תמונה למסך', type: 'select', value: 'contain', options: [['contain', 'התאמה עם שוליים'], ['cover', 'מילוי (חיתוך שוליים)'], ['fill', 'מתיחה']] },
     ]);
     if (!f) return;
@@ -235,9 +250,7 @@ async function groupPage(id) {
       const fits = screens.some((s) => s.width && s.height && Math.abs(c.width / c.height - s.width / s.height) < 0.02);
       if (!fits && screens.some((s) => s.width)) w.push(['warn', 'יחס מידות שונה מהמסכים (' + resolutions.join(', ') + ')']);
     }
-    if (c.kind === 'video' && c.duration && c.duration > group.slot_seconds + 0.3) {
-      w.push(c.allow_long ? ['ok', 'ארוך מהסלוט, אושר חיתוך'] : ['bad', 'ארוך מהסלוט (' + c.duration + ' שנ\') – לא ישודר עד אישור']);
-    }
+    if (c.kind === 'video' && c.play_seconds && c.duration && Number(c.play_seconds) < c.duration - 0.2) w.push(['warn', 'הסרטון ייחתך אחרי ' + c.play_seconds + ' שנ\'']);
     if (c.end_date && c.end_date < today) w.push(['', 'הסתיים']);
     else if (c.start_date && c.start_date > today) w.push(['', 'מתחיל ב-' + ilDate(c.start_date)]);
     return w;
@@ -264,11 +277,11 @@ async function groupPage(id) {
             <div class="small muted">${c.kind === 'video' ? 'סרטון ' + (c.duration ?? '?') + ' שנ\'' : 'תמונה'} · ${dims(c.width, c.height)} · ${fmtSize(c.size_bytes)}</div>
             <div>${w.map(([cls, t]) => h`<span class="tag ${cls}">${esc(t)}</span>`).join('')}</div>
             <div class="row small" style="margin-top:4px">
+              <label>זמן ניגון <input type="number" step="0.5" min="1" max="600" data-f="play_seconds" value="${c.play_seconds ?? ''}" placeholder="${playSecs({ ...c, play_seconds: null }, group)}"> שנ'</label>
               <label>מ- <input type="date" data-f="start_date" value="${c.start_date || ''}"></label>
               <label>עד <input type="date" data-f="end_date" value="${c.end_date || ''}"></label>
               ${s.rotation === 'weighted' ? h`<label>משקל <input type="number" min="1" max="100" data-f="weight" value="${c.weight}"></label>` : ''}
               <label><input type="checkbox" data-f="enabled" ${c.enabled ? 'checked' : ''}> פעיל</label>
-              ${c.kind === 'video' && c.duration > group.slot_seconds + 0.3 ? h`<label><input type="checkbox" data-f="allow_long" ${c.allow_long ? 'checked' : ''}> מאשר חיתוך</label>` : ''}
               <a class="btn" href="${esc(mediaUrl(c.file_path))}" target="_blank" rel="noopener">צפייה</a>
               <button data-a="delcr" class="danger">מחיקה</button>
             </div>
@@ -283,7 +296,7 @@ async function groupPage(id) {
   app.innerHTML = h`
     <div class="row"><a href="#/groups" class="btn">→ קבוצות</a><h1 style="margin:0 8px">${esc(group.name)}</h1><span class="spacer"></span>
       <button id="editg">הגדרות קבוצה</button></div>
-    <p class="small muted">סלוט ${group.slot_seconds} שניות · ${{ contain: 'התאמה עם שוליים', cover: 'מילוי', fill: 'מתיחה' }[group.fit]} · הסבב כולל רק סלוטים שיש בהם תוכן פעיל היום. תמונה מוצגת לכל אורך הסלוט.</p>
+    <p class="small muted">תמונה ${group.slot_seconds} שניות, סרטון לפי האורך שלו (אפשר לשנות לכל קריאייטיב) · ${{ contain: 'התאמה עם שוליים', cover: 'מילוי', fill: 'מתיחה' }[group.fit]} · הסבב כולל רק סלוטים שיש בהם תוכן פעיל היום.</p>
 
     <h2>מה המסכים מציגים עכשיו ובהמשך</h2>
     <div class="card"><div class="preview" id="preview"></div><div class="small muted" id="pvinfo"></div></div>
@@ -311,15 +324,17 @@ async function groupPage(id) {
     const p0 = plan(Date.now());
     if (!p0) { el.innerHTML = '<p class="muted">אין תוכן פעיל היום. המסכים יציגו מסך שחור.</p>'; $('#pvinfo').textContent = ''; return; }
     const items = [];
+    let prevEnd = 0;
     for (let k = 0; k < Math.max(8, p0.n * 2); k++) {
-      const p = plan(p0.start + k * p0.len + 1);
+      const p = k === 0 ? p0 : plan(prevEnd);
       if (!p) break;
+      prevEnd = p.end;
       const c = p.creative;
       items.push(h`<div class="pv" ${k === 0 ? 'style="font-weight:700"' : ''}><img src="${esc(mediaUrl(c.kind === 'video' ? c.poster_path || '' : c.file_path))}" alt="">
-        <div>${esc(p.slot.label || 'סלוט ' + (p.pos + 1))}</div><div class="t">${k === 0 ? 'עכשיו' : fmtTime(p.start)}</div></div>`);
+        <div>${esc(p.slot.label || 'סלוט ' + (p.pos + 1))}</div><div class="t">${k === 0 ? 'עכשיו' : fmtTime(p.start)} · ${Math.round((p.end - p.start) / 100) / 10} שנ'</div></div>`);
     }
     el.innerHTML = items.join('');
-    $('#pvinfo').textContent = `סבב מלא: ${p0.n} סלוטים × ${p0.len / 1000} שניות = ${Math.round(p0.n * p0.len / 1000)} שניות`;
+    $('#pvinfo').textContent = `הסבב הנוכחי: ${p0.n} סלוטים, ${Math.round(p0.loopMs / 1000)} שניות`;
   };
   drawPreview(); clearInterval(groupTimer); groupTimer = setInterval(drawPreview, 1000);
 
@@ -327,7 +342,7 @@ async function groupPage(id) {
   $('#editg').onclick = async () => {
     const f = await formDialog('הגדרות קבוצה', [
       { name: 'name', label: 'שם', value: group.name, required: true },
-      { name: 'slot_seconds', label: 'אורך סלוט בשניות', type: 'number', value: group.slot_seconds, min: 3, max: 120 },
+      { name: 'slot_seconds', label: 'זמן ברירת מחדל לתמונה (שניות)', type: 'number', value: group.slot_seconds, min: 2, max: 300 },
       { name: 'fit', label: 'התאמת תמונה למסך', type: 'select', value: group.fit, options: [['contain', 'התאמה עם שוליים'], ['cover', 'מילוי (חיתוך שוליים)'], ['fill', 'מתיחה']] },
       { name: 'delete', label: 'למחיקת הקבוצה וכל התוכן שלה הקלד: מחק', placeholder: '' },
     ]);
@@ -399,7 +414,8 @@ async function groupPage(id) {
         inp.onchange = async () => {
           let v = inp.type === 'checkbox' ? inp.checked : inp.value;
           if (inp.type === 'date') v = v || null;
-          if (inp.type === 'number') v = Math.max(1, Math.min(100, parseInt(v, 10) || 1));
+          if (inp.dataset.f === 'weight') v = Math.max(1, Math.min(100, parseInt(v, 10) || 1));
+          if (inp.dataset.f === 'play_seconds') v = v === '' ? null : Math.max(1, Math.min(600, Math.round(parseFloat(v) * 10) / 10 || 10));
           const upd = { [inp.dataset.f]: v };
           const sd = inp.dataset.f === 'start_date' ? v : c.start_date, ed = inp.dataset.f === 'end_date' ? v : c.end_date;
           if (sd && ed && ed < sd) { toast('תאריך הסיום לפני תאריך ההתחלה'); inp.value = c[inp.dataset.f] || ''; return; }

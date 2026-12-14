@@ -13,7 +13,7 @@
 // - Each creative shown is logged (proof of play) and sent with a heartbeat every minute.
 //
 // URL: player/?s=<screen key>      demo without server: player/?demo=1
-// Extra: &debug=1 shows an info overlay, &dur=12 overrides slot seconds (demo only).
+// Extra: &debug=1 shows an info overlay, &dur=12 sets the demo images' seconds (demo only).
 (function () {
   'use strict';
 
@@ -106,13 +106,13 @@
       group: { id: 'demo', name: 'Demo', slot_seconds: dur, fit: 'contain' },
       slots: [
         { id: 'slot-1', position: 1, label: 'Slot 1 (2 creatives)', rotation: 'equal', creatives: [
-          { id: 'c-a', name: 'VIDEO A', kind: 'video', file: 'video-a.mp4', poster: 'video-a.jpg', duration: 10, weight: 1 },
-          { id: 'c-b', name: 'IMAGE B', kind: 'image', file: 'img-b.jpg', weight: 1 }] },
+          { id: 'c-a', name: 'VIDEO A', kind: 'video', file: 'video-a.mp4', poster: 'video-a.jpg', duration: 10, seconds: 10, weight: 1 },
+          { id: 'c-b', seconds: dur, name: 'IMAGE B', kind: 'image', file: 'img-b.jpg', weight: 1 }] },
         { id: 'slot-2', position: 2, label: 'Slot 2 (2 creatives)', rotation: 'equal', creatives: [
-          { id: 'c-c', name: 'IMAGE C', kind: 'image', file: 'img-c.jpg', weight: 1 },
-          { id: 'c-d', name: 'IMAGE D', kind: 'image', file: 'img-d.jpg', weight: 1 }] },
+          { id: 'c-c', seconds: dur, name: 'IMAGE C', kind: 'image', file: 'img-c.jpg', weight: 1 },
+          { id: 'c-d', seconds: Math.max(2, Math.round(dur / 2)), name: 'IMAGE D', kind: 'image', file: 'img-d.jpg', weight: 1 }] },
         { id: 'slot-3', position: 3, label: 'Slot 3', rotation: 'equal', creatives: [
-          { id: 'c-e', name: 'IMAGE E', kind: 'image', file: 'img-e.jpg', weight: 1 }] }
+          { id: 'c-e', seconds: dur, name: 'IMAGE E', kind: 'image', file: 'img-e.jpg', weight: 1 }] }
       ]
     };
   }
@@ -203,11 +203,10 @@
     // first the creatives coming up next, so a fresh screen starts showing content soon
     var p = planAt(now());
     if (p && !p.empty) {
-      for (var k = 0; k < 2 * p.n * 4; k++) {
-        var q = planAt(p.start + k * p.len + 1);
-        if (q && q.creative) {
-          add(q.creative.posterUrl); add(q.creative.url);
-        }
+      var q = p;
+      for (var k = 0; k < p.n * 6 && q && q.creative; k++) {
+        add(q.creative.posterUrl); add(q.creative.url);
+        q = planAt(q.end);
       }
     }
     for (var i = 0; i < sched.slots.length; i++) {
@@ -302,23 +301,50 @@
   }
 
   // ---------------------------------------------------------------- rotation plan
-  var actMemoKey = '', actMemo = [];
-  function activeSlots(day) {
+  // Every appearance lasts as long as the creative chosen for it (image: 10s by default,
+  // video: its own length, both editable in the admin). So loops have different lengths.
+  // The pattern of choices repeats after P loops (P = least common multiple of the slots'
+  // rotation lengths); one such cycle lasts D ms. Position at time t = t mod D, counted
+  // from a fixed point in time, so every screen with the same schedule computes the same
+  // thing, even right after a page reload.
+  var MAX_CYCLE_LOOPS = 2000;
+  var actMemoKey = '', actMemo = null;
+  function gcd(a, b) { while (b) { var t = b; b = a % b; a = t; } return a; }
+  function secsMs(c) { return Math.max(1000, Math.round((parseFloat(c.seconds) || 10) * 1000)); }
+  function choiceIdx(a, loop) {
+    if (a.list.length === 1) return 0;
+    if (a.seq) return a.seq[loop % a.seq.length];
+    return loop % a.list.length;
+  }
+  function loopMs(act, loop) {
+    var sum = 0;
+    for (var i = 0; i < act.length; i++) sum += secsMs(act[i].list[choiceIdx(act[i], loop)]);
+    return sum;
+  }
+  function cycleFor(day) {
     var key = schedVer + '|' + day;
     if (key === actMemoKey) return actMemo;
-    var out = [];
-    for (var i = 0; i < sched.slots.length; i++) {
+    var act = [], i, j;
+    for (i = 0; i < sched.slots.length; i++) {
       var s = sched.slots[i], list = [], cs = s.creatives || [];
-      for (var j = 0; j < cs.length; j++) {
+      for (j = 0; j < cs.length; j++) {
         var c = cs[j];
         if (c.start && c.start > day) continue;
         if (c.end && c.end < day) continue;
         list.push(c);
       }
-      if (list.length) out.push({ slot: s, list: list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
+      if (list.length) act.push({ slot: s, list: list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
     }
-    actMemoKey = key; actMemo = out;
-    return out;
+    var cyc = { act: act, P: 1, D: 0, starts: [0] };
+    if (act.length) {
+      for (i = 0; i < act.length; i++) {
+        var L = act[i].seq ? act[i].seq.length : act[i].list.length;
+        cyc.P = Math.min(MAX_CYCLE_LOOPS, cyc.P / gcd(cyc.P, L) * L);
+      }
+      for (j = 0; j < cyc.P; j++) { cyc.D += loopMs(act, j); cyc.starts.push(cyc.D); }
+    }
+    actMemoKey = key; actMemo = cyc;
+    return cyc;
   }
 
   // Smooth weighted round robin: weights 2:1 give A,B,A,A,B,A... spread out, not in blocks.
@@ -337,16 +363,22 @@
   // What should be on screen at time ms (server clock).
   function planAt(ms) {
     if (!sched || !sched.group) return null;
-    var len = Math.max(3, sched.group.slot_seconds || 10) * 1000;
-    var act = activeSlots(dayStr(ms));
-    if (!act.length) return { empty: true, len: len };
-    var g = Math.floor(ms / len), n = act.length, pos = g % n, loop = Math.floor(g / n);
-    var a = act[pos], idx;
-    if (a.list.length === 1) idx = 0;
-    else if (a.seq) idx = a.seq[loop % a.seq.length];
-    else idx = loop % a.list.length;
-    return { key: g, start: g * len, end: (g + 1) * len, len: len, n: n, pos: pos, loop: loop,
-      slot: a.slot, list: a.list, idx: idx, creative: a.list[idx] };
+    var cyc = cycleFor(dayStr(ms));
+    if (!cyc.act.length) return { empty: true };
+    var g = Math.floor(ms / cyc.D), r = ms - g * cyc.D;
+    // which loop of the cycle (binary search in the loop start times)
+    var lo = 0, hi = cyc.P - 1;
+    while (lo < hi) { var mid = (lo + hi + 1) >> 1; if (cyc.starts[mid] <= r) lo = mid; else hi = mid - 1; }
+    var k = lo, t = g * cyc.D + cyc.starts[k], act = cyc.act;
+    for (var pos = 0; pos < act.length; pos++) {
+      var idx = choiceIdx(act[pos], k), c = act[pos].list[idx], d = secsMs(c);
+      if (ms < t + d || pos === act.length - 1) {
+        return { key: t, start: t, end: t + d, n: act.length, pos: pos, loop: g * cyc.P + k,
+          loopMs: cyc.starts[k + 1] - cyc.starts[k], slot: act[pos].slot, list: act[pos].list, idx: idx, creative: c };
+      }
+      t += d;
+    }
+    return null;
   }
 
   // The planned creative, or the next one in the same slot that is downloaded.
@@ -532,10 +564,10 @@
   // Read the next creative into memory before its slot starts, so the switch is instant.
   var preparedKey = null;
   function prepareNext(p) {
-    if (preparedKey === p.key + 1) return;
+    if (preparedKey === p.end) return;
     if (now() - p.start < 500) return; // let the current one start first
-    preparedKey = p.key + 1;
-    var np = planAt(p.end + 1), c = readyChoice(np);
+    preparedKey = p.end;
+    var np = planAt(p.end), c = readyChoice(np);
     var keep = {};
     if (curItem) keep[curItem.url] = true;
     if (c) {

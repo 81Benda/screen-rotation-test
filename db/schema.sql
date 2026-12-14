@@ -8,7 +8,7 @@
 create table if not exists public.groups (
   id uuid primary key default gen_random_uuid(),
   name text not null,
-  slot_seconds int not null default 10 check (slot_seconds between 3 and 120),
+  slot_seconds int not null default 10 check (slot_seconds between 2 and 300), -- default play time of an image
   fit text not null default 'contain' check (fit in ('contain', 'cover', 'fill')),
   notes text,
   created_at timestamptz not null default now()
@@ -30,7 +30,8 @@ create table if not exists public.screens (
 );
 
 -- A slot = one place in the group's loop, usually sold to one advertiser.
--- It holds one or more creatives that take turns (rotation).
+-- It holds one or more creatives that take turns (rotation). Each appearance lasts as long
+-- as the creative chosen for it (see creatives.play_seconds).
 create table if not exists public.slots (
   id uuid primary key default gen_random_uuid(),
   group_id uuid not null references public.groups(id) on delete cascade,
@@ -57,7 +58,9 @@ create table if not exists public.creatives (
   end_date date,                   -- null = no end
   weight int not null default 1 check (weight between 1 and 100),
   enabled boolean not null default true,
-  allow_long boolean not null default false, -- admin approved a video longer than the slot (it gets cut)
+  play_seconds numeric check (play_seconds is null or play_seconds between 1 and 600),
+                                   -- how long it stays on screen; null = image: the group default
+                                   -- (10s), video: its full length. A shorter time cuts the video.
   created_at timestamptz not null default now()
 );
 
@@ -141,13 +144,13 @@ begin
             'duration', c.duration,
             'start', c.start_date,
             'end', c.end_date,
-            'weight', c.weight
+            'weight', c.weight,
+            'seconds', greatest(1, coalesce(c.play_seconds,
+                         case when c.kind = 'video' and c.duration > 0 then c.duration else g.slot_seconds end))
           ) order by c.created_at, c.id)
           from public.creatives c
           where c.slot_id = sl.id and c.enabled
             and (c.end_date is null or c.end_date >= current_date - 1)
-            -- a video longer than the slot plays only after the admin approved cutting it
-            and not (c.kind = 'video' and coalesce(c.duration, 0) > g.slot_seconds + 0.3 and not c.allow_long)
         ), '[]'::jsonb)
       ) order by sl.position, sl.created_at, sl.id)
       from public.slots sl

@@ -1,15 +1,12 @@
-# Screen rotation test
+# Screen rotation system
 
-Test page for the VNNOX full-screen Web page widget: alternates an embedded video and image every 10s.
+Videri-style rotation (several creatives taking turns in one paid slot) for mall ad screens
+that are managed in NovaStar Vnnox. Each screen shows our web player full screen in a Vnnox
+"Webpage" widget.
 
-URL params: `debug=0` hides the overlay, `dur=12` sets slot seconds, `sync=0` uses a local timer, `video=URL` / `image=URL` test real creatives.
-
-## Offline playback (v2)
-
-- `sw.js` is a service worker: network first, cached copy when the network is down or slower than 4s. The page must load once while online to be saved.
-- `offline.appcache` is a fallback for old browsers without service workers.
-- The bottom-right tag shows `OFFLINE READY` (green) once the page is saved. The debug bar shows `net`, `page loads` (counter that survives reloads), `prev load`, `sw`, `cached`, `appcache`.
-
-## v8
-
-The video is a separate file, `video-a.mp4`, instead of base64 inside the page (page went from ~600 KB to ~90 KB). `sw.js` caches it and answers the browser's byte-range requests from the cache, so it also plays offline.
+- `player/`: the web player (plain ES5 for the Chrome 73 WebView in LCB2K players). Clock-synced rotation, offline cache, proof of play and heartbeat. Demo without a server: `player/?demo=1&debug=1`.
+- `admin/`: the management pages (Hebrew, right to left): groups, screens, slots, creatives, screen status.
+- `db/schema.sql`: the Supabase database, access rules and player functions.
+- `config.js`: Supabase URL and anon key, shared by the player and the admin pages.
+- `SETUP.md`: setup steps (Hebrew).
+- `index.html`, `sw.js`, `video-a.mp4`: the original pilot test page (v11), kept as is.

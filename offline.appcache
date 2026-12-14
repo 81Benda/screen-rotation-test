@@ -1,8 +1,9 @@
 CACHE MANIFEST
-# v7 2026-12-14
+# v8 2026-12-14 (fallback for old browsers without service worker)
 CACHE:
 ./
 index.html
+video-a.mp4
 
 NETWORK:
 *

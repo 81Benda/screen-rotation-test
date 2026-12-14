@@ -121,7 +121,26 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   img.onerror=function(){log('IMAGE ERROR',true);};
 
   vid.muted=true; vid.setAttribute('muted','');
-  vid.src=vsrc; try{vid.load();}catch(e){}
+  // v10: read the whole video file once into memory (one read from the offline cache),
+  // then play it from memory. Avoids the browser asking the cache for many small
+  // byte ranges while playing, which starved the slow player (7fps, 'waiting').
+  // ?vmode=file plays the file directly instead, for comparison.
+  var VMODE=param('vmode','blob');
+  var vLoading=false;
+  function setVideoSrc(u){vLoading=false; vsrc=u; vid.src=u; try{vid.load();}catch(e){}
+    if(cur===0){pendingSince=new Date().getTime(); var p=vid.play(); if(p&&p['catch'])p['catch'](function(){});}}
+  if(VMODE==='blob'&&window.XMLHttpRequest&&(window.URL||window.webkitURL)){
+    var vt0=new Date().getTime(),xhr=new XMLHttpRequest(); vLoading=true;
+    xhr.open('GET',vsrc,true); xhr.responseType='blob';
+    xhr.onload=function(){
+      if(xhr.status===200||xhr.status===0&&xhr.response){
+        log('video file read in '+(new Date().getTime()-vt0)+'ms ('+Math.round(xhr.response.size/1024)+'KB)');
+        setVideoSrc((window.URL||window.webkitURL).createObjectURL(xhr.response));
+      }else{log('video read failed '+xhr.status+', playing file directly',true);setVideoSrc(vsrc);}
+    };
+    xhr.onerror=function(){log('video read error, playing file directly',true);setVideoSrc(vsrc);};
+    xhr.send();
+  }else setVideoSrc(vsrc);
   if(isrc)img.src=isrc;
 
   function show(idx){
@@ -131,8 +150,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
       // browser's default "play" placeholder is never visible
       pendingVid=true; pendingSince=new Date().getTime();
       vposter.className='layer on'; img.className='layer'; vid.className='layer';
-      try{vid.currentTime=0;}catch(e){}
-      var p=vid.play(); if(p&&p['catch'])p['catch'](function(e){log('play() rejected: '+(e&&e.name),true);});
+      if(!vLoading){
+        try{vid.currentTime=0;}catch(e){}
+        var p=vid.play(); if(p&&p['catch'])p['catch'](function(e){log('play() rejected: '+(e&&e.name),true);});
+      }
       lastVT=-1;
     }else{
       pendingVid=false;
@@ -168,6 +189,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   var stuckSlots=0,consecStuck=0,kickedThisSlot=false;
   function watchdog(){
     if(cur!==0||!pendingVid){kickedThisSlot=false;return;}
+    if(vLoading)return;
     var waited=new Date().getTime()-pendingSince;
     if(waited<3000||kickedThisSlot)return;
     kickedThisSlot=true; stuckSlots++; consecStuck++;
@@ -213,11 +235,11 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   }
   function render(){
     var el=Math.floor((new Date().getTime()-t0)/1000),h=Math.floor(el/3600),m=Math.floor(el%3600/60),s=el%60;
-    var html='ROTATION TEST v9  slot '+DUR/1000+'s  sync='+(SYNC?1:0)+'\n'+
+    var html='ROTATION TEST v10  slot '+DUR/1000+'s  sync='+(SYNC?1:0)+'\n'+
       'window '+window.innerWidth+'x'+window.innerHeight+'  screen '+screen.width+'x'+screen.height+'  dpr '+(window.devicePixelRatio||1)+'\n'+
       'uptime '+h+'h'+(m<10?'0':'')+m+'m'+(s<10?'0':'')+s+'s  switches '+switches+'  errors '+errCount+'\n'+
       'video t='+vid.currentTime.toFixed(1)+' ready='+vid.readyState+' net='+vid.networkState+' paused='+vid.paused+' stuck='+stuckSlots+'\n'+
-      'v9  smooth: '+fpsTxt+'\n'+
+      'v10 '+VMODE+'  smooth: '+fpsTxt+'\n'+
       'load: content '+window.__firstContentMs+'ms  script '+scriptMs+'ms  video '+(firstVideoMs?firstVideoMs+'ms':'-')+'\n'+
       'net '+(navigator.onLine?'online':'OFFLINE')+'  page loads '+loads+'  prev load '+prevLoad+'\n'+
       'sw '+swState+'  cached '+(cached?'yes':'no')+'  appcache '+acState+'\n'+

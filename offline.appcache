@@ -1,5 +1,5 @@
 CACHE MANIFEST
-# v8 2026-12-14 (fallback for old browsers without service worker)
+# v9 2026-12-14
 CACHE:
 ./
 index.html

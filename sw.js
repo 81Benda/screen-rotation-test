@@ -1,6 +1,6 @@
 // Offline cache for the rotation test page.
 // Network first (so updates arrive while online), cached copy when the network is down or slow.
-var VERSION = 'v3';
+var VERSION = 'v4';
 var CACHE = 'rotation-' + VERSION;
 var PAGE_URLS = ['./', './index.html'];
 var NET_TIMEOUT_MS = 4000;

@@ -1,7 +1,7 @@
 // Offline cache for the rotation test page and its video.
 // Page: network first (4s timeout), cached copy when offline.
 // Video: cache first, with Range support (the browser asks for byte ranges of media files).
-var VERSION = 'v8';
+var VERSION = 'v9';
 var CACHE = 'rotation-' + VERSION;
 var PAGE_URLS = ['./', './index.html'];
 var MEDIA_URLS = ['./video-a.mp4'];
@@ -48,7 +48,9 @@ function pageResponse(req) {
     var done = false;
     function finish(r) { if (!done && r) { done = true; resolve(r); } }
     var timer = setTimeout(function () { fromCache(req).then(finish); }, NET_TIMEOUT_MS);
-    fetch(req).then(function (res) {
+    // no-cache: always ask GitHub if the page changed (GitHub Pages lets browsers keep it
+    // 10 minutes otherwise, which delayed updates on the player)
+    fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' }).then(function (res) {
       if (res && res.ok) {
         var copy = res.clone();
         caches.open(CACHE).then(function (c) {

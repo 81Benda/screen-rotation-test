@@ -178,8 +178,28 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
     try{vid.src=vsrc; vid.load();}catch(e){}
     var p=vid.play(); if(p&&p['catch'])p['catch'](function(){});
   }
+  // Smoothness meter: frames the browser decoded / dropped per second while the video plays
+  var fpsTxt='-',lastDec=-1,lastDrop=0,lastFpsT=0,worstFps=99,totalDrop=0;
+  function frameCounts(){
+    if(vid.getVideoPlaybackQuality){var q=vid.getVideoPlaybackQuality();return [q.totalVideoFrames,q.droppedVideoFrames];}
+    if(typeof vid.webkitDecodedFrameCount==='number')return [vid.webkitDecodedFrameCount,vid.webkitDroppedFrameCount||0];
+    return null;
+  }
+  function measureFps(){
+    var now=new Date().getTime(),fc=frameCounts();
+    if(!fc){fpsTxt='n/a';return;}
+    if(cur===0&&!pendingVid&&!vid.paused&&lastDec>=0&&now-lastFpsT>=1900){
+      var sec=(now-lastFpsT)/1000,fps=(fc[0]-lastDec)/sec,drop=Math.max(0,fc[1]-lastDrop);
+      if(fps>=0&&fps<200){
+        totalDrop+=drop; if(fps<worstFps)worstFps=fps;
+        fpsTxt=fps.toFixed(0)+'fps drop '+drop+' (worst '+worstFps.toFixed(0)+'fps, dropped total '+totalDrop+')';
+        if(fps<20)log('video slow: '+fps.toFixed(0)+'fps, dropped '+drop,true);
+      }
+    }
+    if(now-lastFpsT>=1900||lastDec<0){lastDec=fc[0];lastDrop=fc[1];lastFpsT=now;}
+  }
   function tick(){
-    show(slotIndex()); revealVideo(); watchdog();
+    show(slotIndex()); revealVideo(); watchdog(); measureFps();
     if(cur===0){ // stall detector: video time must advance while visible
       var vt=vid.currentTime;
       if(lastVT>=0&&vt===lastVT&&!vid.paused){stallCount++; if(stallCount===3)log('video frozen at '+vt.toFixed(2)+'s',true);}else stallCount=0;
@@ -189,11 +209,12 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   }
   function render(){
     var el=Math.floor((new Date().getTime()-t0)/1000),h=Math.floor(el/3600),m=Math.floor(el%3600/60),s=el%60;
-    var html='ROTATION TEST v6  slot '+DUR/1000+'s  sync='+(SYNC?1:0)+'\n'+
+    var html='ROTATION TEST v7  slot '+DUR/1000+'s  sync='+(SYNC?1:0)+'\n'+
       'window '+window.innerWidth+'x'+window.innerHeight+'  screen '+screen.width+'x'+screen.height+'  dpr '+(window.devicePixelRatio||1)+'\n'+
       'uptime '+h+'h'+(m<10?'0':'')+m+'m'+(s<10?'0':'')+s+'s  switches '+switches+'  errors '+errCount+'\n'+
       'video t='+vid.currentTime.toFixed(1)+' ready='+vid.readyState+' net='+vid.networkState+' paused='+vid.paused+' stuck='+stuckSlots+'\n'+
-      'v6  load: content '+window.__firstContentMs+'ms  script '+scriptMs+'ms  video '+(firstVideoMs?firstVideoMs+'ms':'-')+'\n'+
+      'v7  smooth: '+fpsTxt+'\n'+
+      'load: content '+window.__firstContentMs+'ms  script '+scriptMs+'ms  video '+(firstVideoMs?firstVideoMs+'ms':'-')+'\n'+
       'net '+(navigator.onLine?'online':'OFFLINE')+'  page loads '+loads+'  prev load '+prevLoad+'\n'+
       'sw '+swState+'  cached '+(cached?'yes':'no')+'  appcache '+acState+'\n'+
       'UA '+navigator.userAgent+'\n';

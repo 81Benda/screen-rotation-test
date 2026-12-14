@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.0';
+  var VERSION = 'p1.1';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -280,7 +280,11 @@
     function done(o) { var l = blobPending[u] || []; delete blobPending[u]; for (var i = 0; i < l.length; i++) l[i](o); }
     caches.open(MEDIA_CACHE).then(function (c) { return c.match(u); }).then(function (r) {
       if (!r) { ready[u] = false; enqueue(u); done(null); return; }
-      return r.blob().then(function (b) {
+      // arrayBuffer + new Blob copies the bytes into memory. r.blob() alone can hand back a
+      // blob that still reads from the cache on disk while playing, which starves the video.
+      var type = r.headers.get('Content-Type') || '';
+      return r.arrayBuffer().then(function (buf) {
+        var b = new Blob([buf], type ? { type: type } : {});
         var o = URLAPI.createObjectURL(b);
         blobUrls[u] = o;
         var ms = new Date().getTime() - t0;
@@ -393,12 +397,14 @@
 
   // ---------------------------------------------------------------- display
   var curKey = null, curItem = null, waitingChoice = false;
-  var frontImg = -1;               // index of the visible <img>, -1 none
+  var frontImg = imgs[0].className.indexOf('on') >= 0 ? 0 : -1; // index of the visible <img> (index.html may already show the last picture)
   var vidShown = false, pendingVid = false, pendingSince = 0, playToken = 0;
   var playStart = 0, playItem = null; // for proof of play
+  var firstPicMs = window.__bootPic ? window.__bootPicMs : 0;
   var stuckTotal = 0, consecStuck = 0, kicked = false, lastVT = -1, frozenTicks = 0;
 
   function setVisible(imgIdx, showVid) {
+    window.__playerTookOver = true;
     for (var i = 0; i < imgs.length; i++) imgs[i].className = (i === imgIdx ? 'layer on' : 'layer');
     vid.className = showVid ? 'layer on' : 'layer';
     frontImg = imgIdx; vidShown = showVid;
@@ -406,6 +412,7 @@
 
   // Put an image (creative or video poster) in the hidden <img>, then show it when decoded.
   function showImage(objUrl, token, onShown, onFail) {
+    if (frontImg < 0 && imgs[0].className.indexOf('on') >= 0) frontImg = 0; // boot picture is up
     var back = imgs[frontImg === 0 ? 1 : 0], backIdx = frontImg === 0 ? 1 : 0, fired = false;
     function go() {
       if (fired || token !== playToken) return;
@@ -459,6 +466,7 @@
         if (!o) { log('image not in cache: ' + c.name, true); waitingChoice = true; return; }
         showImage(o, token, function () {
           startPlay(item);
+          lsSet('lastpic', c.url);
           if (prev && prev.kind === 'video') stopVideo();
         });
       });
@@ -477,7 +485,7 @@
       if (c.posterUrl && ready[c.posterUrl]) {
         getBlobUrl(c.posterUrl, function (po) {
           if (token !== playToken) return;
-          if (po) showImage(po, token, function () { startPlay(item); loadIt(); }, loadIt);
+          if (po) showImage(po, token, function () { startPlay(item); lsSet('lastpic', c.posterUrl); loadIt(); }, loadIt);
           else loadIt();
         });
       } else loadIt();
@@ -602,6 +610,9 @@
     }
     revealVideo();
     watchdog();
+    measureFps();
+    if (!firstPicMs && window.__bootPic) firstPicMs = window.__bootPicMs;
+    if (!firstPicMs && (frontImg >= 0 || vidShown)) firstPicMs = new Date().getTime() - (window.__navStart || bootT);
     if (DEBUG) render(p);
   }
 
@@ -614,10 +625,35 @@
   }
   function savePlays() { lsSet('plays', JSON.stringify(plays)); }
 
+  var mcMemo = null, mcAt = 0;
   function mediaCounts() {
+    var t = new Date().getTime();
+    if (mcMemo && t - mcAt < 5000) return mcMemo;
     var urls = wantedUrls(), r = 0;
     for (var i = 0; i < urls.length; i++) if (ready[urls[i]]) r++;
-    return { ready: r, total: urls.length };
+    mcAt = t; mcMemo = { ready: r, total: urls.length };
+    return mcMemo;
+  }
+
+  // Smoothness meter: frames decoded / dropped per second while a video is on screen.
+  var fps = { now: null, worst: null, dropped: 0, lastDec: -1, lastDrop: 0, lastT: 0, w: 0, h: 0 };
+  function frameCounts() {
+    if (vid.getVideoPlaybackQuality) { var q = vid.getVideoPlaybackQuality(); return [q.totalVideoFrames, q.droppedVideoFrames]; }
+    if (typeof vid.webkitDecodedFrameCount === 'number') return [vid.webkitDecodedFrameCount, vid.webkitDroppedFrameCount || 0];
+    return null;
+  }
+  function measureFps() {
+    var t = new Date().getTime(), fc = frameCounts();
+    if (!fc || !vidShown || vid.paused || vid.ended) { fps.lastDec = -1; return; }
+    if (fps.lastDec >= 0 && fc[0] >= fps.lastDec && t - fps.lastT >= 1900) {
+      var f = (fc[0] - fps.lastDec) / ((t - fps.lastT) / 1000), d = Math.max(0, fc[1] - fps.lastDrop);
+      if (f < 200) {
+        fps.now = Math.round(f); fps.dropped += d;
+        if (fps.worst === null || f < fps.worst) fps.worst = Math.round(f);
+        fps.w = vid.videoWidth; fps.h = vid.videoHeight;
+      }
+    }
+    if (fps.lastDec < 0 || t - fps.lastT >= 1900) { fps.lastDec = fc[0]; fps.lastDrop = fc[1]; fps.lastT = t; }
   }
 
   function statusObj() {
@@ -633,6 +669,9 @@
       errors: errCount,
       recent_errors: recentErrors,
       stuck_videos: stuckTotal,
+      video_fps: fps.now, video_fps_worst: fps.worst, video_dropped: fps.dropped,
+      video_size: fps.w ? fps.w + 'x' + fps.h : null,
+      boot_ms: firstPicMs,
       pending_plays: plays.length,
       window: window.innerWidth + 'x' + window.innerHeight,
       ua: navigator.userAgent
@@ -656,7 +695,7 @@
   // ---------------------------------------------------------------- debug overlay
   var renderN = 0;
   function render(p) {
-    if (++renderN % 2) return;
+    if (++renderN % 4) return;
     dbg.style.display = 'block';
     var mc = mediaCounts(), up = Math.round((new Date().getTime() - bootT) / 1000);
     var html = 'PLAYER ' + VERSION + (DEMO ? ' DEMO' : '') + '  ' + (sched && sched.screen ? sched.screen.name : '-') +
@@ -671,6 +710,8 @@
     } else html += (p && p.empty ? 'no active content\n' : 'no schedule\n');
     html += 'media ' + mc.ready + '/' + mc.total + ' downloaded' + (downloading ? ' (downloading, ' + queue.length + ' queued)' : '') +
       '  plays to send ' + plays.length + '\n' +
+      'video ' + (fps.w ? fps.w + 'x' + fps.h + ' ' : '') + 'fps ' + (fps.now === null ? '-' : fps.now) + ' (worst ' + (fps.worst === null ? '-' : fps.worst) + ', dropped ' + fps.dropped + ')' +
+      '  first picture ' + (firstPicMs ? firstPicMs + 'ms' : '-') + (window.__bootPic ? ' (boot pic)' : '') + '\n' +
       'video t=' + vid.currentTime.toFixed(1) + ' ready=' + vid.readyState + ' paused=' + vid.paused + ' stuck=' + stuckTotal +
       '  uptime ' + up + 's  loads ' + loads + '  errors ' + errCount + '\n' +
       'sw ' + swState + '  window ' + window.innerWidth + 'x' + window.innerHeight + '\n';
@@ -699,7 +740,7 @@
   if (sched) syncMedia(DEMO);
   fetchSchedule();
   tick();
-  setInterval(tick, 200);
+  setInterval(tick, 250);
   setInterval(fetchSchedule, 60000);
   setInterval(function () { syncMedia(false); }, 30000); // retries failed downloads
   setTimeout(heartbeat, 10000);

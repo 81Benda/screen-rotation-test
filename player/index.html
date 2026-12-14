@@ -23,6 +23,25 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   <video id="vid" class="layer" poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" muted playsinline webkit-playsinline preload="auto"></video>
   <div id="msg"></div>
 </div>
+<script>
+// Runs before anything else loads: put the last picture this screen showed back on screen
+// right away (served from the offline cache by sw.js), so a page reload is never black.
+(function () {
+  var T = window.performance && performance.timing;
+  window.__navStart = T ? T.navigationStart : new Date().getTime();
+  try {
+    var m = /[?&]s=([^&#]*)/.exec(location.search), demo = /[?&]demo=1/.test(location.search);
+    var u = localStorage.getItem('rs_' + (demo ? 'demo' : (m ? decodeURIComponent(m[1]) : '')) + '_lastpic');
+    if (u) {
+      var im = document.getElementById('imgA');
+      im.onload = function () {
+        if (!window.__playerTookOver) { im.className = 'layer on'; window.__bootPic = true; window.__bootPicMs = new Date().getTime() - window.__navStart; }
+      };
+      im.src = u;
+    }
+  } catch (e) {}
+})();
+</script>
 <div id="dbg"></div>
 <script src="../config.js"></script>
 <script src="player.js"></script>

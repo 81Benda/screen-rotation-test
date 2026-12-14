@@ -1,6 +1,7 @@
 // Admin pages for the screen rotation system (Hebrew, right to left).
 // Runs in a modern browser (PC or phone) and talks to Supabase directly.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+import { needsCompression, compressVideo, bitrate } from './compress.js';
 
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
@@ -144,12 +145,23 @@ function probeVideo(file) {
   });
 }
 
-async function uploadCreative(file, group, slot, onStep) {
+// The largest screen size in a group: videos are shrunk to it.
+const screenTarget = (screens) => {
+  const s = screens.filter((x) => x.width && x.height);
+  return s.length ? { width: Math.max(...s.map((x) => x.width)), height: Math.max(...s.map((x) => x.height)) } : { width: 1920, height: 1920 };
+};
+
+async function uploadCreative(file, group, slot, onStep, target) {
   const isVideo = /^video\//.test(file.type) || /\.(mp4|m4v|mov|webm)$/i.test(file.name);
   const isImage = /^image\//.test(file.type) || /\.(jpe?g|png|gif|webp)$/i.test(file.name);
   if (!isVideo && !isImage) throw new Error('סוג קובץ לא נתמך: ' + file.name);
   onStep('בודק ' + file.name);
-  const info = isVideo ? await probeVideo(file) : await probeImage(file);
+  let info = isVideo ? await probeVideo(file) : await probeImage(file);
+  if (isVideo && needsCompression({ ...info, size: file.size }, target)) {
+    const poster = info.poster;
+    file = await compressVideo(file, info, target, onStep);
+    info = { ...(await probeVideo(file)), poster };
+  }
   const id = uuid();
   const ext = (file.name.split('.').pop() || (isVideo ? 'mp4' : 'jpg')).toLowerCase();
   const path = `${group.id}/${id}.${ext}`;
@@ -174,7 +186,7 @@ async function uploadCreative(file, group, slot, onStep) {
 // ------------------------------------------------------------------ pages
 async function loginPage() {
   nav.hidden = true;
-  app.innerHTML = h`<div class="card login"><h1>כניסה</h1>
+  app.innerHTML = h`<div class="card login"><div class="logo">▦</div><h1>כניסה לניהול המסכים</h1>
     <form id="lf"><label class="f">מייל<input name="email" type="email" required autocomplete="username"></label>
     <label class="f">סיסמה<input name="password" type="password" required autocomplete="current-password"></label>
     <button class="primary">כניסה</button><div id="lerr" class="bad small"></div></form></div>`;
@@ -201,19 +213,20 @@ async function groupsPage() {
   ]);
   if (fail(g.error || s.error || sl.error || c.error, 'טעינה')) return;
   const today = todayIL();
-  app.innerHTML = h`<div class="row"><h1>קבוצות</h1><span class="spacer"></span><button class="primary" id="addg">+ קבוצה חדשה</button></div>
-    <p class="muted small">קבוצה = מסכים שמנגנים את אותו סבב באותו רגע (למשל כל הטוטמים במתחם אחד באותה רזולוציה).</p>
+  app.innerHTML = h`<div class="hero"><div><h1>קבוצות מסכים</h1>
+      <div class="muted small">קבוצה היא כמה מסכים שמציגים את אותו סבב באותו רגע, למשל כל הטוטמים במתחם אחד באותה רזולוציה.</div></div>
+      <span class="spacer"></span><button class="primary" id="addg">+ קבוצה חדשה</button></div>
     <div class="grid">${g.data.map((grp) => {
       const scr = s.data.filter((x) => x.group_id === grp.id);
       const online = scr.filter((x) => screenState(x).cls === 'ok').length;
       const slots = sl.data.filter((x) => x.group_id === grp.id && x.enabled);
       const slotIds = new Set(slots.map((x) => x.id));
       const live = c.data.filter((x) => slotIds.has(x.slot_id) && x.enabled && !(x.end_date && x.end_date < today)).length;
-      return h`<a class="card" style="text-decoration:none;color:inherit" href="#/group/${grp.id}">
-        <div style="font-weight:700;font-size:17px">${esc(grp.name)}</div>
-        <div class="small muted">${slots.length} סלוטים · ${live} קריאייטיבים · תמונה ${grp.slot_seconds} שניות</div>
-        <div class="small"><span class="dot ${scr.length ? (online === scr.length ? 'ok' : 'warn') : ''}"></span>${online}/${scr.length} מסכים מחוברים</div></a>`;
-    }).join('') || '<p class="muted">אין עדיין קבוצות. התחל ב"קבוצה חדשה".</p>'}</div>`;
+      return h`<a class="card groupcard" href="#/group/${grp.id}">
+        <div class="gname">${esc(grp.name)}</div>
+        <div class="chips"><span class="chip"><span class="dot ${scr.length ? (online === scr.length ? 'ok' : 'warn') : ''}"></span>${online}/${scr.length} מחוברים</span>
+          <span class="chip">${slots.length} סלוטים</span><span class="chip">${live} קריאייטיבים</span></div></a>`;
+    }).join('') || '<div class="empty"><b>עוד אין קבוצות</b><br>התחל ב"קבוצה חדשה".</div>'}</div>`;
   $('#addg').onclick = async () => {
     const f = await formDialog('קבוצה חדשה', [
       { name: 'name', label: 'שם (למשל מלחה טוטמים)', required: true },
@@ -251,70 +264,115 @@ async function groupPage(id) {
       if (!fits && screens.some((s) => s.width)) w.push(['warn', 'יחס מידות שונה מהמסכים (' + resolutions.join(', ') + ')']);
     }
     if (c.kind === 'video' && c.play_seconds && c.duration && Number(c.play_seconds) < c.duration - 0.2) w.push(['warn', 'הסרטון ייחתך אחרי ' + c.play_seconds + ' שנ\'']);
+    if (c.kind === 'video' && needsCompression({ width: c.width, height: c.height, duration: c.duration, size: c.size_bytes }, screenTarget(screens))) {
+      w.push(['bad', 'סרטון כבד (' + (bitrate(c.size_bytes, c.duration) / 1e6).toFixed(1) + ' Mbps) – עלול להתנגן לאט. לחץ "כיווץ"']);
+    }
     if (c.end_date && c.end_date < today) w.push(['', 'הסתיים']);
     else if (c.start_date && c.start_date > today) w.push(['', 'מתחיל ב-' + ilDate(c.start_date)]);
     return w;
   }
 
+  const thumbOf = (c) => mediaUrl(c.kind === 'video' ? c.poster_path || '' : c.file_path);
   const slotHtml = (s, i) => {
     const list = creatives.filter((c) => c.slot_id === s.id);
-    return h`<div class="card slot ${s.enabled ? '' : 'off'}" data-slot="${s.id}">
+    const liveN = list.filter((c) => c.enabled && !(c.end_date && c.end_date < today)).length;
+    return h`<section class="slot ${s.enabled ? '' : 'off'}" data-slot="${s.id}">
       <div class="slot-head">
-        <span class="pos">${i + 1}</span>
-        <input data-f="label" value="${esc(s.label || '')}" placeholder="שם הסלוט / מפרסם" style="flex:1;min-width:140px">
-        <select data-f="rotation"><option value="equal" ${s.rotation === 'equal' ? 'selected' : ''}>לסירוגין</option><option value="weighted" ${s.rotation === 'weighted' ? 'selected' : ''}>לפי משקלים</option></select>
-        <label class="small"><input type="checkbox" data-f="enabled" ${s.enabled ? 'checked' : ''}> פעיל</label>
-        <button data-a="up" title="למעלה" ${i === 0 ? 'disabled' : ''}>▲</button>
-        <button data-a="down" title="למטה" ${i === slots.length - 1 ? 'disabled' : ''}>▼</button>
-        <button data-a="delslot" class="danger" title="מחיקת סלוט">מחיקה</button>
+        <span class="pos" title="מיקום בסבב">${i + 1}</span>
+        <input class="slot-name" data-f="label" value="${esc(s.label || '')}" placeholder="שם המפרסם בסלוט">
+        <span class="chip">${liveN} פעילים</span>
+        <span class="spacer"></span>
+        <select data-f="rotation" title="איך הקריאייטיבים מתחלפים"><option value="equal" ${s.rotation === 'equal' ? 'selected' : ''}>מתחלפים לסירוגין</option><option value="weighted" ${s.rotation === 'weighted' ? 'selected' : ''}>לפי משקלים</option></select>
+        <label class="switch" title="סלוט פעיל"><input type="checkbox" data-f="enabled" ${s.enabled ? 'checked' : ''}><span></span></label>
+        <span class="iconbar">
+          <button class="icon" data-a="up" title="הזז למעלה" ${i === 0 ? 'disabled' : ''}>↑</button>
+          <button class="icon" data-a="down" title="הזז למטה" ${i === slots.length - 1 ? 'disabled' : ''}>↓</button>
+          <button class="icon danger" data-a="delslot" title="מחיקת הסלוט">🗑</button>
+        </span>
       </div>
+      <div class="tiles">
       ${list.map((c) => {
         const w = creativeWarnings(c);
-        return h`<div class="cr ${c.enabled ? '' : 'off'}" data-cr="${c.id}">
-          <img class="thumb" loading="lazy" src="${esc(mediaUrl(c.kind === 'video' ? c.poster_path || '' : c.file_path))}" alt="">
-          <div class="body">
-            <div class="name">${esc(c.name)}</div>
-            <div class="small muted">${c.kind === 'video' ? 'סרטון ' + (c.duration ?? '?') + ' שנ\'' : 'תמונה'} · ${dims(c.width, c.height)} · ${fmtSize(c.size_bytes)}</div>
-            <div>${w.map(([cls, t]) => h`<span class="tag ${cls}">${esc(t)}</span>`).join('')}</div>
-            <div class="row small" style="margin-top:4px">
-              <label>זמן ניגון <input type="number" step="0.5" min="1" max="600" data-f="play_seconds" value="${c.play_seconds ?? ''}" placeholder="${playSecs({ ...c, play_seconds: null }, group)}"> שנ'</label>
-              <label>מ- <input type="date" data-f="start_date" value="${c.start_date || ''}"></label>
-              <label>עד <input type="date" data-f="end_date" value="${c.end_date || ''}"></label>
-              ${s.rotation === 'weighted' ? h`<label>משקל <input type="number" min="1" max="100" data-f="weight" value="${c.weight}"></label>` : ''}
-              <label><input type="checkbox" data-f="enabled" ${c.enabled ? 'checked' : ''}> פעיל</label>
-              <a class="btn" href="${esc(mediaUrl(c.file_path))}" target="_blank" rel="noopener">צפייה</a>
-              <button data-a="delcr" class="danger">מחיקה</button>
-            </div>
-          </div></div>`;
-      }).join('') || '<p class="muted small">אין קריאייטיבים בסלוט.</p>'}
-      <label class="drop">גרור לכאן תמונות או סרטונים, או <u>בחר קבצים</u>
-        <input type="file" accept="image/*,video/mp4,video/*" multiple hidden data-a="upload"></label>
-      <div class="small muted" data-progress></div>
-    </div>`;
+        const heavy = c.kind === 'video' && needsCompression({ width: c.width, height: c.height, duration: c.duration, size: c.size_bytes }, screenTarget(screens));
+        return h`<article class="tile ${c.enabled ? '' : 'off'}" data-cr="${c.id}">
+          <a class="pic" href="${esc(mediaUrl(c.file_path))}" target="_blank" rel="noopener" title="צפייה בקובץ">
+            <img loading="lazy" src="${esc(thumbOf(c))}" alt="">
+            <span class="badge">${c.kind === 'video' ? '▶ ' : ''}${playSecs(c, group)} שנ'</span>
+          </a>
+          <div class="tile-body">
+            <div class="row nowrap"><div class="name" title="${esc(c.name)}">${esc(c.name)}</div><span class="spacer"></span>
+              <label class="switch sm" title="פעיל"><input type="checkbox" data-f="enabled" ${c.enabled ? 'checked' : ''}><span></span></label></div>
+            <div class="meta">${c.kind === 'video' ? 'סרטון' : 'תמונה'} · ${dims(c.width, c.height)} · ${fmtSize(c.size_bytes)}</div>
+            ${w.length ? h`<div class="tags">${w.map(([cls, t]) => h`<span class="tag ${cls}">${esc(t)}</span>`).join('')}</div>` : ''}
+            ${heavy ? '<button data-a="shrink" class="primary wide">כיווץ הסרטון</button>' : ''}
+            <details><summary>זמנים ותאריכים</summary>
+              <div class="fields">
+                <label>זמן ניגון (שניות)<input type="number" step="0.5" min="1" max="600" data-f="play_seconds" value="${c.play_seconds ?? ''}" placeholder="${playSecs({ ...c, play_seconds: null }, group)} (ברירת מחדל)"></label>
+                <label>מתאריך<input type="date" data-f="start_date" value="${c.start_date || ''}"></label>
+                <label>עד תאריך<input type="date" data-f="end_date" value="${c.end_date || ''}"></label>
+                ${s.rotation === 'weighted' ? h`<label>משקל<input type="number" min="1" max="100" data-f="weight" value="${c.weight}"></label>` : ''}
+                <button data-a="delcr" class="danger wide">מחיקת הקריאייטיב</button>
+              </div>
+            </details>
+          </div>
+        </article>`;
+      }).join('')}
+        <label class="tile add drop"><span class="plus">+</span><span>הוספת תמונה או סרטון</span><span class="meta">אפשר לגרור קבצים לכאן</span>
+          <input type="file" accept="image/*,video/mp4,video/*" multiple hidden data-a="upload"></label>
+      </div>
+      <div class="progress small" data-progress></div>
+    </section>`;
   };
 
+  const onlineN = screens.filter((x) => screenState(x).cls === 'ok').length;
+  const tab = sessionStorage.getItem('tab') === 'screens' ? 'screens' : 'content';
   app.innerHTML = h`
-    <div class="row"><a href="#/groups" class="btn">→ קבוצות</a><h1 style="margin:0 8px">${esc(group.name)}</h1><span class="spacer"></span>
-      <button id="editg">הגדרות קבוצה</button></div>
-    <p class="small muted">תמונה ${group.slot_seconds} שניות, סרטון לפי האורך שלו (אפשר לשנות לכל קריאייטיב) · ${{ contain: 'התאמה עם שוליים', cover: 'מילוי', fill: 'מתיחה' }[group.fit]} · הסבב כולל רק סלוטים שיש בהם תוכן פעיל היום.</p>
+    <div class="crumbs"><a href="#/groups">כל הקבוצות</a> ‹ ${esc(group.name)}</div>
+    <div class="hero">
+      <div><h1>${esc(group.name)}</h1>
+        <div class="chips">
+          <span class="chip"><span class="dot ${screens.length ? (onlineN === screens.length ? 'ok' : 'warn') : ''}"></span>${onlineN}/${screens.length} מסכים מחוברים</span>
+          <span class="chip">${slots.length} סלוטים</span>
+          <span class="chip">תמונה ${group.slot_seconds} שנ' · סרטון לפי אורכו</span>
+        </div></div>
+      <span class="spacer"></span>
+      <button id="editg">⚙ הגדרות</button>
+    </div>
+    <div class="tabs"><button data-tab="content" class="${tab === 'content' ? 'on' : ''}">תוכן וסבב</button><button data-tab="screens" class="${tab === 'screens' ? 'on' : ''}">מסכים (${screens.length})</button></div>
 
-    <h2>מה המסכים מציגים עכשיו ובהמשך</h2>
-    <div class="card"><div class="preview" id="preview"></div><div class="small muted" id="pvinfo"></div></div>
+    <div data-pane="content" ${tab === 'content' ? '' : 'hidden'}>
+      <div class="card">
+        <div class="row"><h2>מה מוצג עכשיו ובהמשך</h2><span class="spacer"></span><span class="small muted" id="pvinfo"></span></div>
+        <div class="preview" id="preview"></div>
+      </div>
+      <div id="slots">${slots.map(slotHtml).join('') || '<div class="empty"><b>עוד אין סלוטים</b><br>סלוט = מקום בסבב שנמכר למפרסם. הוסף סלוט ואז העלה אליו תמונות או סרטונים.</div>'}</div>
+      <button class="primary big" id="addslot">+ הוספת סלוט</button>
+    </div>
 
-    <div class="row"><h2>סלוטים</h2><span class="spacer"></span><button class="primary" id="addslot">+ סלוט</button></div>
-    <div id="slots">${slots.map(slotHtml).join('') || '<p class="muted">אין סלוטים. הוסף סלוט והעלה אליו קריאייטיבים.</p>'}</div>
+    <div data-pane="screens" ${tab === 'screens' ? '' : 'hidden'}>
+      <div class="grid">
+      ${screens.map((s) => {
+        const st = screenState(s), ls = s.last_status || {};
+        return h`<div class="card screen" data-screen="${s.id}">
+          <div class="row nowrap"><span class="dot ${st.cls}"></span><b>${esc(s.name)}</b><span class="spacer"></span><span class="meta">${dims(s.width, s.height)}</span></div>
+          <div class="meta">${esc(st.text)}${s.vnnox_name ? ' · ' + esc(s.vnnox_name) : ''}</div>
+          ${ls.showing ? h`<div class="small">מציג: ${esc(ls.showing.creative)}</div>` : ''}
+          ${ls.media ? h`<div class="meta">קבצים ${ls.media.ready}/${ls.media.total}${ls.video_fps != null ? ' · סרטון ' + ls.video_fps + ' פריימים לשנייה' : ''}${ls.errors ? ' · שגיאות ' + ls.errors : ''}</div>` : ''}
+          <div class="row" style="margin-top:8px"><button class="primary" data-a="copy">העתק כתובת נגן</button><button data-a="editscreen">עריכה</button><button class="icon danger" data-a="delscreen" title="מחיקה">🗑</button></div>
+        </div>`;
+      }).join('')}
+        <button class="card addcard" id="addscreen"><span class="plus">+</span>הוספת מסך</button>
+      </div>
+      <p class="small muted">כל מסך מקבל כתובת נגן. ב-Vnnox מדביקים אותה בווידג'ט Webpage על כל המסך, בעמוד אחד באורך 3600 שניות.</p>
+    </div>`;
 
-    <div class="row"><h2>מסכים בקבוצה</h2><span class="spacer"></span><button class="primary" id="addscreen">+ מסך</button></div>
-    <div class="tablewrap"><table><tr><th>מסך</th><th>רזולוציה</th><th>מצב</th><th>מציג עכשיו</th><th></th></tr>
-    ${screens.map((s) => {
-      const st = screenState(s), ls = s.last_status || {};
-      return h`<tr data-screen="${s.id}"><td><b>${esc(s.name)}</b><div class="small muted">${esc(s.vnnox_name || '')}</div></td>
-        <td>${dims(s.width, s.height)}</td>
-        <td><span class="dot ${st.cls}"></span>${esc(st.text)}${ls.media ? h`<div class="small muted">קבצים ${ls.media.ready}/${ls.media.total}${ls.errors ? ' · שגיאות ' + ls.errors : ''}</div>` : ''}</td>
-        <td class="small">${ls.showing ? esc((ls.showing.slot || '') + ': ' + ls.showing.creative) : ''}</td>
-        <td class="row"><button data-a="copy">העתק כתובת נגן</button><button data-a="editscreen">עריכה</button><button data-a="delscreen" class="danger">מחיקה</button></td></tr>`;
-    }).join('') || '<tr><td colspan="5" class="muted">אין מסכים. הוסף מסך כדי לקבל כתובת נגן ל-Vnnox.</td></tr>'}
-    </table></div>`;
+  $$('.tabs [data-tab]').forEach((b) => {
+    b.onclick = () => {
+      sessionStorage.setItem('tab', b.dataset.tab);
+      $$('.tabs [data-tab]').forEach((x) => x.classList.toggle('on', x === b));
+      $$('[data-pane]').forEach((p) => { p.hidden = p.dataset.pane !== b.dataset.tab; });
+    };
+  });
 
   // live preview of the coming slots, same rules as the player
   const plan = planner(group, slots, creatives);
@@ -322,7 +380,7 @@ async function groupPage(id) {
     const el = $('#preview');
     if (!el) { clearInterval(groupTimer); return; }
     const p0 = plan(Date.now());
-    if (!p0) { el.innerHTML = '<p class="muted">אין תוכן פעיל היום. המסכים יציגו מסך שחור.</p>'; $('#pvinfo').textContent = ''; return; }
+    if (!p0) { el.innerHTML = '<p class="muted">אין תוכן פעיל היום, ולכן המסכים יציגו מסך שחור.</p>'; $('#pvinfo').textContent = ''; return; }
     const items = [];
     let prevEnd = 0;
     for (let k = 0; k < Math.max(8, p0.n * 2); k++) {
@@ -330,8 +388,8 @@ async function groupPage(id) {
       if (!p) break;
       prevEnd = p.end;
       const c = p.creative;
-      items.push(h`<div class="pv" ${k === 0 ? 'style="font-weight:700"' : ''}><img src="${esc(mediaUrl(c.kind === 'video' ? c.poster_path || '' : c.file_path))}" alt="">
-        <div>${esc(p.slot.label || 'סלוט ' + (p.pos + 1))}</div><div class="t">${k === 0 ? 'עכשיו' : fmtTime(p.start)} · ${Math.round((p.end - p.start) / 100) / 10} שנ'</div></div>`);
+      items.push(h`<div class="pv ${k === 0 ? 'now' : ''}"><img src="${esc(mediaUrl(c.kind === 'video' ? c.poster_path || '' : c.file_path))}" alt="">
+        <div class="pvname">${esc(p.slot.label || 'סלוט ' + (p.pos + 1))}</div><div class="t">${k === 0 ? 'עכשיו' : fmtTime(p.start)} · ${Math.round((p.end - p.start) / 100) / 10} שנ'</div></div>`);
     }
     el.innerHTML = items.join('');
     $('#pvinfo').textContent = `הסבב הנוכחי: ${p0.n} סלוטים, ${Math.round(p0.loopMs / 1000)} שניות`;
@@ -423,6 +481,28 @@ async function groupPage(id) {
           if (!fail(error, 'שמירה')) { toast('נשמר. המסכים יתעדכנו תוך כ-2 דקות'); route(); }
         };
       });
+      const shrink = $('[data-a=shrink]', row);
+      if (shrink) shrink.onclick = async () => {
+        const prog = $('[data-progress]', el);
+        shrink.disabled = true;
+        try {
+          prog.textContent = 'מוריד את הסרטון...';
+          const res = await fetch(mediaUrl(c.file_path));
+          if (!res.ok) throw new Error('הורדה נכשלה ' + res.status);
+          const orig = new File([await res.blob()], c.name + '.mp4', { type: 'video/mp4' });
+          const out = await compressVideo(orig, { width: c.width, height: c.height, duration: c.duration }, screenTarget(screens), (t) => { prog.textContent = t; });
+          const info = await probeVideo(out);
+          const path = `${group.id}/${uuid()}.mp4`;
+          prog.textContent = 'מעלה (' + fmtSize(out.size) + ')';
+          let { error } = await db.storage.from('media').upload(path, out, { contentType: 'video/mp4', upsert: false, cacheControl: '31536000' });
+          if (error) throw error;
+          ({ error } = await db.from('creatives').update({ file_path: path, width: info.width, height: info.height, duration: info.duration, size_bytes: out.size }).eq('id', c.id));
+          if (error) throw error;
+          await db.storage.from('media').remove([c.file_path]);
+          toast(`הסרטון כווץ מ-${fmtSize(c.size_bytes)} ל-${fmtSize(out.size)}. המסכים יתעדכנו תוך כ-2 דקות`, 5000);
+          route();
+        } catch (e) { fail(e, 'כיווץ'); shrink.disabled = false; prog.textContent = ''; }
+      };
       $('[data-a=delcr]', row).onclick = async () => {
         if (!(await confirmBox(`למחוק את "${c.name}"?`))) return;
         const { error } = await db.from('creatives').delete().eq('id', c.id);
@@ -438,7 +518,7 @@ async function groupPage(id) {
       if (!files.length) return;
       let ok = 0;
       for (const file of files) {
-        try { await uploadCreative(file, group, s, (t) => { prog.textContent = t; }); ok++; }
+        try { await uploadCreative(file, group, s, (t) => { prog.textContent = t; }, screenTarget(screens)); ok++; }
         catch (e) { fail(e, file.name); }
       }
       prog.textContent = '';

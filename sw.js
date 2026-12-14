@@ -1,7 +1,7 @@
 // Offline cache for the rotation test page and its video.
 // Page: network first (4s timeout), cached copy when offline.
 // Video: cache first, with Range support (the browser asks for byte ranges of media files).
-var VERSION = 'v10';
+var VERSION = 'v11';
 var CACHE = 'rotation-' + VERSION;
 var PAGE_URLS = ['./', './index.html'];
 var MEDIA_URLS = ['./video-a.mp4'];

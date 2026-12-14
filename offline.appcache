@@ -1,0 +1,8 @@
+CACHE MANIFEST
+# v2 2026-12-14 (fallback for old browsers without service worker)
+CACHE:
+./
+index.html
+
+NETWORK:
+*

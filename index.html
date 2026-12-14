@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html manifest="offline.appcache">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
@@ -34,6 +34,47 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
   var dbg=document.getElementById('dbg'),tag=document.getElementById('tag');
   var t0=new Date().getTime(),logs=[],switches=0,cur=-1,lastVT=-1,stallCount=0,errCount=0;
   if(!DEBUG){dbg.style.display='none';tag.style.display='none';}
+
+  // ---- page-load history (survives reloads) so we can tell if the player reloaded the page ----
+  var loads=0,prevLoad='-';
+  try{
+    loads=(parseInt(localStorage.getItem('rt_loads'),10)||0)+1;
+    prevLoad=localStorage.getItem('rt_last')||'-';
+    localStorage.setItem('rt_loads',loads);
+    localStorage.setItem('rt_last',hhmmss(new Date())+(navigator.onLine?' online':' OFFLINE'));
+  }catch(e){}
+  function hhmmss(d){function z(n){return(n<10?'0':'')+n;}return z(d.getHours())+':'+z(d.getMinutes())+':'+z(d.getSeconds());}
+
+  // ---- offline support: service worker (modern) + appcache (old webviews) ----
+  var swState='checking',cached=false,acState='none';
+  window.addEventListener('online',function(){log('NETWORK ONLINE');},false);
+  window.addEventListener('offline',function(){log('NETWORK OFFLINE',true);},false);
+  if(!('serviceWorker' in navigator)){swState='unsupported';}
+  else if(location.protocol!=='https:'&&location.hostname!=='localhost'){swState='needs https';}
+  else{
+    swState=navigator.serviceWorker.controller?'active':'registering';
+    navigator.serviceWorker.register('sw.js').then(function(reg){
+      if(swState!=='active')swState='installed';
+      if(reg.installing)reg.installing.addEventListener('statechange',function(){checkCache();});
+      checkCache();
+    })['catch'](function(e){swState='error: '+(e&&e.message);log('SW register failed: '+(e&&e.message),true);});
+    navigator.serviceWorker.addEventListener('controllerchange',function(){swState='active';checkCache();});
+  }
+  function checkCache(){
+    if(!window.caches)return;
+    caches.keys().then(function(keys){
+      var n=0,found=false;
+      if(!keys.length)return;
+      for(var i=0;i<keys.length;i++)caches.open(keys[i]).then(function(c){
+        return c.match('./',{ignoreSearch:true});
+      }).then(function(r){n++;if(r)found=true;if(n===keys.length&&found){if(!cached)log('page saved for offline');cached=true;}});
+    });
+  }
+  setInterval(checkCache,5000);
+  var AC=['uncached','idle','checking','downloading','updateready','obsolete'];
+  function acStatus(){try{if(window.applicationCache)acState=AC[window.applicationCache.status]||'?';}catch(e){}}
+  function offlineReady(){acStatus();return (cached&&swState!=='unsupported')||acState==='idle'||acState==='updateready';}
+
 
   function log(s,isErr){
     var t=((new Date().getTime()-t0)/1000).toFixed(1);
@@ -78,7 +119,12 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
       img.className='layer on'; vid.className='layer';
       try{vid.pause();}catch(e){}
     }
-    tag.innerHTML=(idx===0?'A: VIDEO':'B: IMAGE')+' #'+switches;
+    renderTag();
+  }
+  function renderTag(){
+    var ok=offlineReady();
+    tag.innerHTML=(cur===0?'A: VIDEO':'B: IMAGE')+' #'+switches+
+      '<br><span style="color:'+(ok?'#0f0':'#f55')+'">'+(ok?'OFFLINE READY':'NOT OFFLINE READY')+'</span>';
   }
   function slotIndex(){
     // sync=1: index from wall clock, so all screens show the same creative at the same moment
@@ -92,14 +138,16 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#
       if(lastVT>=0&&vt===lastVT&&!vid.paused){stallCount++; if(stallCount===3)log('video frozen at '+vt.toFixed(2)+'s',true);}else stallCount=0;
       lastVT=vt;
     }
-    if(DEBUG)render();
+    if(DEBUG){render();renderTag();}
   }
   function render(){
     var el=Math.floor((new Date().getTime()-t0)/1000),h=Math.floor(el/3600),m=Math.floor(el%3600/60),s=el%60;
-    var html='ROTATION TEST v1  slot '+DUR/1000+'s  sync='+(SYNC?1:0)+'\n'+
+    var html='ROTATION TEST v2  slot '+DUR/1000+'s  sync='+(SYNC?1:0)+'\n'+
       'window '+window.innerWidth+'x'+window.innerHeight+'  screen '+screen.width+'x'+screen.height+'  dpr '+(window.devicePixelRatio||1)+'\n'+
       'uptime '+h+'h'+(m<10?'0':'')+m+'m'+(s<10?'0':'')+s+'s  switches '+switches+'  errors '+errCount+'\n'+
       'video t='+vid.currentTime.toFixed(1)+' ready='+vid.readyState+' paused='+vid.paused+'\n'+
+      'net '+(navigator.onLine?'online':'OFFLINE')+'  page loads '+loads+'  prev load '+prevLoad+'\n'+
+      'sw '+swState+'  cached '+(cached?'yes':'no')+'  appcache '+acState+'\n'+
       'UA '+navigator.userAgent+'\n';
     for(var i=0;i<logs.length;i++){
       var l=logs[i].replace(/</g,'&lt;');

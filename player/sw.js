@@ -1,9 +1,12 @@
-// Keeps the player's own files (page, script, settings) for offline use.
-// Network first with a 4 second limit, then the saved copy. Media files are not handled
-// here: player.js downloads them into its own cache ("rs-media-v1").
-var CACHE = 'rs-shell-v1';
+// Offline support for the player.
+// - Page, script and settings: network first (limit 3s), saved copy when offline. When the
+//   device knows it is offline the saved copy is used at once, so a reload is not black.
+// - Media files: served from the player's media cache ("rs-media-v1", filled by player.js)
+//   when they are there. That lets the page show the last picture instantly on reload.
+var CACHE = 'rs-shell-v2';
+var MEDIA_CACHE = 'rs-media-v1';
 var SHELL = ['./', './player.js', '../config.js'];
-var NET_TIMEOUT_MS = 4000;
+var NET_TIMEOUT_MS = 3000;
 
 self.addEventListener('install', function (e) {
   e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(SHELL); })
@@ -21,7 +24,7 @@ function shellKey(req) {
   var u = new URL(req.url);
   if (u.origin !== self.location.origin) return null;
   var base = new URL('./', self.location).pathname;          // .../player/
-  var root = new URL('../', self.location).pathname;         // repo root
+  var root = new URL('../', self.location).pathname;         // site root
   if (req.mode === 'navigate' || u.pathname === base || u.pathname === base + 'index.html') return new URL('./', self.location).href;
   if (u.pathname === base + 'player.js') return new URL('./player.js', self.location).href;
   if (u.pathname === root + 'config.js') return new URL('../config.js', self.location).href;
@@ -32,12 +35,11 @@ function fromCache(key) {
   return caches.open(CACHE).then(function (c) { return c.match(key); });
 }
 
-self.addEventListener('fetch', function (e) {
-  var req = e.request;
-  if (req.method !== 'GET') return;
-  var key = shellKey(req);
-  if (!key) return;
-  e.respondWith(new Promise(function (resolve) {
+function shellResponse(key) {
+  if (self.navigator && self.navigator.onLine === false) {
+    return fromCache(key).then(function (r) { return r || fetch(key); });
+  }
+  return new Promise(function (resolve) {
     var done = false;
     function finish(r) { if (!done && r) { done = true; resolve(r); } }
     var timer = setTimeout(function () { fromCache(key).then(finish); }, NET_TIMEOUT_MS);
@@ -57,5 +59,17 @@ self.addEventListener('fetch', function (e) {
         finish(r || new Response('offline', { status: 503 }));
       });
     });
-  }));
+  });
+}
+
+self.addEventListener('fetch', function (e) {
+  var req = e.request;
+  if (req.method !== 'GET') return;
+  var key = shellKey(req);
+  if (key) { e.respondWith(shellResponse(key)); return; }
+  // pictures the page asks for by URL (the boot picture): answer from the media cache
+  if (req.destination === 'image' || /\.(jpe?g|png|gif|webp)(\?|$)/i.test(req.url)) {
+    e.respondWith(caches.open(MEDIA_CACHE).then(function (c) { return c.match(req.url); })
+      .then(function (r) { return r || fetch(req); }));
+  }
 });

@@ -9,6 +9,10 @@ const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
 let db = null;
+let me = null; // {id, role: 'admin'|'sales', name, blocked}
+// A user name without "@" signs in as <name>@users.screens.local (same rule in the admin-users function).
+const LOGIN_DOMAIN = 'users.screens.local';
+const loginEmail = (l) => { l = l.trim().toLowerCase(); return l.includes('@') ? l : l + '@' + LOGIN_DOMAIN; };
 
 // ------------------------------------------------------------------ helpers
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -161,7 +165,9 @@ function planner(group, slots, creatives) {
     let st = g * cyc.D + cyc.starts[lo];
     for (let pos = 0; pos < cyc.act.length; pos++) {
       const a = cyc.act[pos], c = a.list[choice(a, lo)], d = ms(c);
-      if (t < st + d || pos === cyc.act.length - 1) return { start: st, end: st + d, n: cyc.act.length, pos, loopMs: cyc.starts[lo + 1] - cyc.starts[lo], slot: a.slot, creative: c };
+      if (t < st + d || pos === cyc.act.length - 1) return { start: st, end: st + d, n: cyc.act.length, pos, loop: lo, loopMs: cyc.starts[lo + 1] - cyc.starts[lo], slot: a.slot, creative: c,
+        // every active slot of this loop, with the creative it shows in it
+        loopSlots: cyc.act.map((x) => ({ slot: x.slot, list: x.list, creative: x.list[choice(x, lo)] })) };
       st += d;
     }
     return null;
@@ -371,13 +377,13 @@ async function bankPicker(group) {
 async function loginPage() {
   nav.hidden = true;
   app.innerHTML = h`<div class="card login"><div class="logo">▦</div><h1>כניסה לניהול המסכים</h1>
-    <form id="lf"><label class="f">מייל<input name="email" type="email" required autocomplete="username"></label>
+    <form id="lf"><label class="f">מייל או שם משתמש<input name="email" required autocomplete="username" dir="ltr"></label>
     <label class="f">סיסמה<input name="password" type="password" required autocomplete="current-password"></label>
     <button class="primary">כניסה</button><div id="lerr" class="bad small"></div></form></div>`;
   $('#lf').onsubmit = async (e) => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.target));
-    const { error } = await db.auth.signInWithPassword({ email: f.email, password: f.password });
+    const { error } = await db.auth.signInWithPassword({ email: loginEmail(f.email), password: f.password });
     if (error) $('#lerr').textContent = 'הכניסה נכשלה: ' + error.message;
     else route();
   };
@@ -955,22 +961,177 @@ async function statusPage(params) {
   $('#gf').onchange = (e) => { location.hash = '#/status' + (e.target.value ? '?g=' + e.target.value : ''); };
 }
 
+// ------------------------------------------------------------------ "מה מתנגן" (admins and sales managers)
+// Every slot of the playlist's loop, in order: the creative it shows in this round, big, and
+// the others in its rotation below. Follows the clock like the screens do.
+async function nowPage(params) {
+  app.innerHTML = '<p class="muted">טוען...</p>';
+  const retry = (msg) => {
+    app.innerHTML = h`<div class="card"><h1>מה מתנגן</h1><p class="bad">שגיאה בטעינה${msg ? ': ' + esc(msg) : ''}</p><button class="primary" id="retry">נסה שוב</button></div>`;
+    $('#retry').onclick = route;
+  };
+  const gq = await db.from('groups').select('id,name,width,height,fit,slot_seconds').order('name');
+  if (gq.error) return retry(gq.error.message);
+  const groups = gq.data;
+  if (!groups.length) {
+    app.innerHTML = h`<div class="card"><h1>מה מתנגן</h1><p>${me.role === 'admin' ? 'עוד אין רשימות ניגון.' : 'לא הוקצו לך רשימות ניגון. פנה למנהל המערכת.'}</p></div>`;
+    return;
+  }
+  const want = params.get('g') || localStorage.getItem('nowG');
+  const group = groups.find((g) => g.id === want) || groups[0];
+  localStorage.setItem('nowG', group.id);
+  const sq = await db.from('slots').select('*').eq('group_id', group.id).order('position');
+  if (sq.error) return retry(sq.error.message);
+  let creatives = [];
+  if (sq.data.length) {
+    const cq = await db.from('creatives').select('id,slot_id,name,kind,file_path,poster_path,width,height,duration,play_seconds,start_date,end_date,weight,enabled,created_at').in('slot_id', sq.data.map((s) => s.id));
+    if (cq.error) return retry(cq.error.message);
+    creatives = cq.data;
+  }
+  app.innerHTML = h`<div class="hero"><div><h1>מה מתנגן</h1><div class="small muted">מתעדכן לבד לפי השעון, כמו המסכים.</div></div><span class="spacer"></span>
+      ${groups.length > 1 ? h`<select id="ng">${groups.map((g) => h`<option value="${g.id}" ${g.id === group.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>` : h`<b>${esc(group.name)}</b>`}
+      ${sizeChip(group)}</div>
+    <div class="row small muted" id="nowinfo"></div>
+    <div class="nowgrid" id="nowgrid"></div>`;
+  if ($('#ng')) $('#ng').onchange = (e) => { location.hash = '#/now?g=' + e.target.value; };
+  const plan = planner(group, sq.data, creatives);
+  const wide = group.width && group.height && group.width / group.height > 2.5;
+  const big = [Math.max(120, Math.min(wide ? 480 : 300, window.innerWidth - 90)), wide ? 140 : 220];
+  $('#nowgrid').classList.toggle('wide', !!wide);
+  let lastKey = '';
+  const draw = () => {
+    const grid = $('#nowgrid');
+    if (!grid) { clearInterval(groupTimer); return; }
+    const p = plan(Date.now());
+    if (!p) { if (lastKey !== 'none') grid.innerHTML = '<div class="empty">אין סלוטים פעילים היום.</div>'; lastKey = 'none'; $('#nowinfo').textContent = ''; return; }
+    $('#nowinfo').textContent = `${p.n} סלוטים בסבב · סבב של ${Math.round(p.loopMs / 1000)} שניות · ${Math.max(0, Math.ceil((p.end - Date.now()) / 1000))} שניות עד ההחלפה הבאה`;
+    const key = p.loop + ':' + p.pos + ':' + p.start;
+    if (key === lastKey) return;
+    lastKey = key;
+    grid.innerHTML = p.loopSlots.map((x, i) => {
+      const live = i === p.pos;
+      const others = x.list.filter((c) => c.id !== x.creative.id);
+      return h`<section class="card nowslot ${live ? 'live' : ''}">
+        <div class="row nowrap"><span class="pos">${i + 1}</span><b class="name">${esc(x.slot.label || 'סלוט ' + (i + 1))}</b><span class="spacer"></span>${live ? '<span class="tag ok">על המסך עכשיו</span>' : ''}</div>
+        <div class="nowbig">${frame(group, thumbOf(x.creative), big[0], big[1])}</div>
+        <div class="small"><b>${esc(x.creative.name)}</b> <span class="muted">· ${x.creative.kind === 'video' ? 'סרטון' : 'תמונה'} · ${playSecs(x.creative, group)} שנ'</span></div>
+        ${others.length ? h`<div class="meta">עוד ברוטציה:</div><div class="nowrot">${others.map((c) => h`<span title="${esc(c.name)}">${frame(group, thumbOf(c), 90, 60)}</span>`).join('')}</div>` : ''}
+      </section>`;
+    }).join('');
+  };
+  draw(); clearInterval(groupTimer); groupTimer = setInterval(draw, 1000);
+}
+
+// ------------------------------------------------------------------ users (admins only)
+async function callUsers(body) {
+  const { data, error } = await db.functions.invoke('admin-users', { body });
+  if (error) {
+    let msg = error.message;
+    try { const j = await error.context.json(); if (j && j.error) msg = j.error; } catch (e) {}
+    throw new Error(msg);
+  }
+  return data;
+}
+
+async function usersPage() {
+  const [pq, aq, gq] = await Promise.all([
+    db.from('profiles').select('*').order('created_at'),
+    db.from('profile_groups').select('user_id,group_id'),
+    db.from('groups').select('id,name,width,height').order('name'),
+  ]);
+  if (fail(pq.error || aq.error || gq.error, 'טעינת משתמשים')) return;
+  const groups = gq.data, gName = Object.fromEntries(groups.map((g) => [g.id, g.name]));
+  const assigned = (uid) => aq.data.filter((a) => a.user_id === uid).map((a) => a.group_id);
+
+  // name, login (new only), password (new only), playlists
+  const userDialog = (u) => openDialog(h`<form method="dialog"><h2 style="margin:0">${u ? 'עריכת ' + esc(u.name) : 'מנהל לקוח חדש'}</h2>
+      <label class="f">שם<input name="name" required value="${esc(u ? u.name : '')}"></label>
+      ${u ? '' : h`<label class="f">שם משתמש או מייל (לכניסה)<input name="login" required dir="ltr" autocomplete="off"></label>
+        <label class="f">סיסמה ראשונית (8 תווים לפחות)<input name="password" required minlength="8" dir="ltr" autocomplete="new-password"></label>`}
+      <div class="label">רשימות ניגון שהוא רואה</div>
+      <div class="pl-list">${groups.map((g) => h`<label class="pl-row"><span class="row nowrap"><input type="checkbox" name="g" value="${g.id}" ${u && assigned(u.user_id).includes(g.id) ? 'checked' : ''}><b class="name">${esc(g.name)}</b>${sizeChip(g)}</span></label>`).join('') || '<div class="muted">אין רשימות ניגון.</div>'}</div>
+      <div class="small bad" data-err></div>
+      <div class="row"><button class="primary" value="ok">שמירה</button><button value="cancel" formnovalidate>ביטול</button></div></form>`,
+    (d, done) => {
+      $('form', d).onsubmit = async (e) => {
+        if (e.submitter && e.submitter.value !== 'ok') return;
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const body = u ? { action: 'update', user_id: u.user_id, name: fd.get('name'), groups: fd.getAll('g') }
+          : { action: 'create', name: fd.get('name'), login: fd.get('login'), password: fd.get('password'), groups: fd.getAll('g') };
+        e.submitter.disabled = true;
+        try { await callUsers(body); done(true); } catch (err) { $('[data-err]', d).textContent = err.message; e.submitter.disabled = false; }
+      };
+    }, 'wide');
+
+  app.innerHTML = h`<div class="hero"><div><h1>משתמשים</h1>
+      <div class="muted small">מנהל לקוח רואה רק את דף "מה מתנגן", ורק את רשימות הניגון שהוקצו לו. הוא לא יכול לשנות כלום.</div></div>
+      <span class="spacer"></span><button class="primary" id="addu">+ מנהל לקוח חדש</button></div>
+    <div class="tablewrap"><table class="status"><thead><tr><th>שם</th><th>כניסה</th><th>תפקיד</th><th>רשימות ניגון</th><th>מצב</th><th></th></tr></thead><tbody>
+    ${pq.data.map((u) => h`<tr data-u="${u.user_id}">
+      <td data-l="שם"><b>${esc(u.name)}</b></td>
+      <td data-l="כניסה" dir="ltr" class="small">${esc(u.login || '')}</td>
+      <td data-l="תפקיד">${u.role === 'admin' ? 'מנהל מערכת' : 'מנהל לקוח'}</td>
+      <td data-l="רשימות ניגון" class="small">${u.role === 'admin' ? 'הכל' : esc(assigned(u.user_id).map((g) => gName[g]).filter(Boolean).join(', ')) || '<span class="warn">לא הוקצו</span>'}</td>
+      <td data-l="מצב">${u.blocked ? '<span class="tag bad">חסום</span>' : '<span class="tag ok">פעיל</span>'}</td>
+      <td>${u.role === 'admin' ? '' : h`<span class="row">
+        <button data-a="edit">עריכה</button><button data-a="pass">איפוס סיסמה</button>
+        <button data-a="block">${u.blocked ? 'ביטול חסימה' : 'חסימה'}</button><button class="icon danger" data-a="del" title="מחיקה">🗑</button></span>`}</td></tr>`).join('')}
+    </tbody></table></div>`;
+
+  $('#addu').onclick = async () => { if (await userDialog(null)) { toast('המשתמש נוצר'); route(); } };
+  $$('[data-u]').forEach((tr) => {
+    const u = pq.data.find((x) => x.user_id === tr.dataset.u);
+    if (u.role === 'admin') return;
+    const act = async (body, okMsg) => { try { await callUsers(body); toast(okMsg); route(); } catch (e) { fail(e, 'משתמשים'); } };
+    $('[data-a=edit]', tr).onclick = async () => { if (await userDialog(u)) { toast('נשמר'); route(); } };
+    $('[data-a=pass]', tr).onclick = async () => {
+      const f = await formDialog('איפוס סיסמה ל' + u.name, [{ name: 'password', label: 'סיסמה חדשה (8 תווים לפחות)', required: true, min: null }]);
+      if (f) act({ action: 'password', user_id: u.user_id, password: f.password }, 'הסיסמה עודכנה');
+    };
+    $('[data-a=block]', tr).onclick = async () => {
+      if (!u.blocked && !(await confirmBox(`לחסום את ${u.name}? הוא לא יוכל להיכנס.`))) return;
+      act({ action: 'block', user_id: u.user_id, blocked: !u.blocked }, u.blocked ? 'החסימה בוטלה' : 'המשתמש נחסם');
+    };
+    $('[data-a=del]', tr).onclick = async () => {
+      if (await confirmBox(`למחוק את המשתמש ${u.name}?`)) act({ action: 'delete', user_id: u.user_id }, 'המשתמש נמחק');
+    };
+  });
+}
+
 // ------------------------------------------------------------------ router
 let statusTimer = null;
+async function loadMe(session) {
+  if (me && me.id === session.user.id) return me;
+  const { data } = await db.from('profiles').select('*').eq('user_id', session.user.id).maybeSingle();
+  me = { id: session.user.id, role: data ? data.role : 'none', name: data ? data.name : '', blocked: data ? data.blocked : false };
+  return me;
+}
 async function route() {
   clearInterval(groupTimer); clearInterval(statusTimer);
   if (!db) return setupPage();
   const { data } = await db.auth.getSession();
-  if (!data.session) return loginPage();
+  if (!data.session) { me = null; return loginPage(); }
+  await loadMe(data.session);
   nav.hidden = false;
-  const hash = location.hash || '#/groups';
+  const admin = me.role === 'admin';
+  $$('#nav [data-admin]').forEach((a) => { a.hidden = !admin; });
+  if (!admin && (me.role !== 'sales' || me.blocked)) {
+    app.innerHTML = '<div class="card"><h1>אין גישה</h1><p>למשתמש הזה אין הרשאה למערכת. פנה למנהל המערכת.</p></div>';
+    return;
+  }
+  let hash = location.hash || (admin ? '#/groups' : '#/now');
+  // a sales manager only sees "מה מתנגן"; the server blocks the rest anyway
+  if (!admin && !hash.startsWith('#/now')) { hash = '#/now'; history.replaceState(null, '', hash); }
   const [path, query] = hash.split('?');
   const params = new URLSearchParams(query || '');
   $$('#nav a').forEach((a) => a.classList.toggle('on', path.startsWith(a.getAttribute('href')) || (a.getAttribute('href') === '#/groups' && path.startsWith('#/group/'))));
   const m = /^#\/group\/([\w-]+)/.exec(path);
   try {
-    if (m) await groupPage(m[1]);
+    if (path.startsWith('#/now')) await nowPage(params);
+    else if (m) await groupPage(m[1]);
     else if (path.startsWith('#/bank')) await bankPage();
+    else if (path.startsWith('#/users')) await usersPage();
     else if (path.startsWith('#/status')) {
       await statusPage(params);
       statusTimer = setInterval(() => { if (!document.querySelector('dialog[open]')) statusPage(params); }, 60000);
@@ -982,6 +1143,6 @@ async function route() {
 if (CFG.supabaseUrl && CFG.anonKey) {
   db = createClient(CFG.supabaseUrl, CFG.anonKey, { auth: { persistSession: true } });
 }
-document.getElementById('logout').onclick = async () => { await db.auth.signOut(); route(); };
+document.getElementById('logout').onclick = async () => { await db.auth.signOut(); me = null; location.hash = ''; route(); };
 window.addEventListener('hashchange', route);
 route();

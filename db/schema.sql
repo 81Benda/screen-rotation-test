@@ -96,7 +96,8 @@ do $$
 declare t text;
 begin
   foreach t in array array['groups', 'screens', 'slots', 'creatives', 'plays'] loop
-    if not exists (select 1 from pg_policies where schemaname = 'public' and tablename = t and policyname = 'operators_all') then
+    -- (v3 below replaces these with admin / sales-manager rules: don't bring them back)
+    if not exists (select 1 from pg_policies where schemaname = 'public' and tablename = t and policyname in ('operators_all', 'admin_all')) then
       execute format('create policy operators_all on public.%I for all to authenticated using (true) with check (true)', t);
     end if;
   end loop;
@@ -313,3 +314,82 @@ end $$;
 drop trigger if exists media_sync_creatives on public.media;
 create trigger media_sync_creatives after update of kind, file_path, poster_path, width, height, duration, size_bytes
 on public.media for each row execute function public.media_sync_creatives();
+
+-- =====================================================================================
+-- v3 (PRD v0.3 §4.0): users and permissions.
+-- admin = מנהל מערכת: sees and changes everything.
+-- sales = מנהל לקוח: only reads the playlists assigned to them (for the "מה מתנגן" page).
+-- Users are created only by an admin, through the admin-users Edge Function
+-- (supabase/functions/admin-users). Self sign-up stays off.
+-- =====================================================================================
+
+create table if not exists public.profiles (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  name text not null default '',
+  login text,                       -- user name or email, as the admin typed it
+  role text not null default 'sales' check (role in ('admin', 'sales')),
+  blocked boolean not null default false,
+  created_at timestamptz not null default now()
+);
+create table if not exists public.profile_groups (
+  user_id uuid not null references public.profiles(user_id) on delete cascade,
+  group_id uuid not null references public.groups(id) on delete cascade,
+  primary key (user_id, group_id)
+);
+
+-- Users that existed before v3 are the system admins.
+insert into public.profiles (user_id, name, login, role)
+select id, coalesce(email, ''), email, 'admin' from auth.users
+on conflict (user_id) do nothing;
+
+create or replace function public.is_admin()
+returns boolean language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.profiles where user_id = auth.uid() and role = 'admin' and not blocked)
+$$;
+-- Playlists the signed-in user may see.
+create or replace function public.my_group_ids()
+returns setof uuid language sql stable security definer set search_path = public as $$
+  select pg.group_id from public.profile_groups pg join public.profiles p on p.user_id = pg.user_id
+  where pg.user_id = auth.uid() and not p.blocked
+$$;
+revoke all on function public.is_admin() from public;
+revoke all on function public.my_group_ids() from public;
+grant execute on function public.is_admin() to authenticated;
+grant execute on function public.my_group_ids() to authenticated;
+
+alter table public.profiles enable row level security;
+alter table public.profile_groups enable row level security;
+
+do $$
+declare t text;
+begin
+  -- admins: everything, on every table
+  foreach t in array array['groups', 'screens', 'slots', 'creatives', 'plays', 'media', 'profiles', 'profile_groups'] loop
+    execute format('drop policy if exists operators_all on public.%I', t);
+    execute format('drop policy if exists admin_all on public.%I', t);
+    execute format('create policy admin_all on public.%I for all to authenticated using (public.is_admin()) with check (public.is_admin())', t);
+  end loop;
+  -- sales managers: read only, and only their playlists
+  drop policy if exists sales_read on public.groups;
+  create policy sales_read on public.groups for select to authenticated using (id in (select public.my_group_ids()));
+  drop policy if exists sales_read on public.slots;
+  create policy sales_read on public.slots for select to authenticated using (group_id in (select public.my_group_ids()));
+  drop policy if exists sales_read on public.creatives;
+  create policy sales_read on public.creatives for select to authenticated
+    using (slot_id in (select id from public.slots where group_id in (select public.my_group_ids())));
+  -- everyone reads their own profile and assignments (to know their role)
+  drop policy if exists self_read on public.profiles;
+  create policy self_read on public.profiles for select to authenticated using (user_id = auth.uid());
+  drop policy if exists self_read on public.profile_groups;
+  create policy self_read on public.profile_groups for select to authenticated using (user_id = auth.uid());
+end $$;
+
+-- Only admins may upload or delete files.
+drop policy if exists media_operators_insert on storage.objects;
+drop policy if exists media_operators_update on storage.objects;
+drop policy if exists media_operators_delete on storage.objects;
+drop policy if exists media_operators_select on storage.objects;
+create policy media_operators_insert on storage.objects for insert to authenticated with check (bucket_id = 'media' and public.is_admin());
+create policy media_operators_update on storage.objects for update to authenticated using (bucket_id = 'media' and public.is_admin());
+create policy media_operators_delete on storage.objects for delete to authenticated using (bucket_id = 'media' and public.is_admin());
+create policy media_operators_select on storage.objects for select to authenticated using (bucket_id = 'media' and public.is_admin());

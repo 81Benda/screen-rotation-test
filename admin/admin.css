@@ -189,3 +189,13 @@ button.danger-bg:hover{background:#b91c1c}
   table.status td:empty{display:none}
 }
 .pv.now img{outline:none}
+/* v3: "מה מתנגן" */
+.nowgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
+.nowslot{margin:0;display:flex;flex-direction:column;gap:8px;min-width:0}
+.nowslot.live{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.nowslot .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nowbig{display:flex;justify-content:center;background:#f4f6fb;border-radius:10px;padding:8px;overflow:hidden}
+.nowbig .frame{max-width:100%}
+.nowrot{display:flex;flex-wrap:wrap;gap:6px}
+@media (max-width:640px){.nowgrid{grid-template-columns:1fr}}
+@media (min-width:641px){.nowgrid.wide{grid-template-columns:repeat(auto-fill,minmax(520px,1fr))}}

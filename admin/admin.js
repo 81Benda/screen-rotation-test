@@ -461,7 +461,7 @@ async function groupPage(id) {
     const note = fitNote(c, group);
     if (note) w.push(['', note]);
     if (c.kind === 'video' && c.play_seconds && c.duration && Number(c.play_seconds) < c.duration - 0.2) w.push(['warn', 'הסרטון ייחתך אחרי ' + c.play_seconds + ' שנ\'']);
-    if (heavyVideo(c)) w.push(['bad', 'סרטון כבד (' + (bitrate(c.size_bytes, c.duration) / 1e6).toFixed(1) + ' Mbps) – עלול להתנגן לאט. לחץ "כיווץ"']);
+    if (heavyVideo(c)) w.push(['bad', 'כבד מדי לנגן (' + dimsText(c.width, c.height) + ', ' + (bitrate(c.size_bytes, c.duration) / 1e6).toFixed(1) + ' Mbps) – ייתקע על המסך. לחץ "כיווץ"']);
     if (c.end_date && c.end_date < today) w.push(['', 'הסתיים']);
     else if (c.start_date && c.start_date > today) w.push(['', 'מתחיל ב-' + ilDate(c.start_date)]);
     return w;

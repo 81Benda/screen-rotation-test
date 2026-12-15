@@ -238,15 +238,19 @@ async function storeMedia(file, info, target, onStep) {
   const name = baseName(file.name);
   if (isVideo && needsCompression({ ...info, size: file.size }, target)) {
     const poster = info.poster;
-    file = await compressVideo(file, info, target, onStep);
-    info = { ...(await probeVideo(file)), poster, isVideo };
+    try {
+      file = await compressVideo(file, info, target, onStep);
+      info = { ...(await probeVideo(file)), poster, isVideo };
+    } catch (e) {
+      throw new Error('הכיווץ נכשל, הסרטון לא נשמר: ' + ((e && e.message) || e));
+    }
   }
   const id = uuid();
   const ext = (file.name.split('.').pop() || (isVideo ? 'mp4' : 'jpg')).toLowerCase();
   const path = `bank/${id}.${ext}`;
   onStep('מעלה ' + file.name + ' (' + fmtSize(file.size) + ')');
   let { error } = await db.storage.from('media').upload(path, file, { contentType: file.type || undefined, upsert: false, cacheControl: '31536000' });
-  if (error) throw error;
+  if (error) { await dropFiles([path]); throw error; } // in case the server kept part of it
   let posterPath = null;
   if (isVideo && info.poster) {
     posterPath = `bank/${id}-poster.jpg`;
@@ -258,8 +262,19 @@ async function storeMedia(file, info, target, onStep) {
     width: info.width, height: info.height, duration: isVideo ? info.duration : null, size_bytes: file.size,
   };
   const res = await db.from('media').insert(row).select().single();
-  if (res.error) { await db.storage.from('media').remove([path, posterPath].filter(Boolean)); throw res.error; }
+  if (res.error) { await dropFiles([path, posterPath].filter(Boolean)); throw res.error; }
   return res.data;
+}
+
+// Deletes uploaded files that did not make it into the bank. If that fails too (no internet),
+// they are remembered and deleted on the next visit, so no partial file stays in storage.
+const ORPHANS = 'admin_orphan_files';
+async function dropFiles(paths) {
+  const all = [...new Set([...(JSON.parse(localStorage.getItem(ORPHANS) || '[]')), ...paths])];
+  if (!all.length) return;
+  let ok = false;
+  try { ok = !(await db.storage.from('media').remove(all)).error; } catch (e) { ok = false; }
+  if (ok) localStorage.removeItem(ORPHANS); else localStorage.setItem(ORPHANS, JSON.stringify(all));
 }
 
 // Creatives that point at bank files. The database copies the file fields from the bank.
@@ -342,6 +357,7 @@ async function applyAssign(items, res) {
       const ins = await db.from('slots').insert({ group_id: t.group.id, position: pos, label: items.length === 1 ? items[0].name : '' }).select('id').single();
       if (ins.error) throw ins.error;
       slotId = ins.data.id;
+      t.slot = slotId; // a retry of a failed file goes to this same new slot
     }
     const { error } = await db.from('creatives').insert(creativeRows(items, slotId, res.settings));
     if (error) throw error;
@@ -363,19 +379,56 @@ async function uploadToPlaylists(files, onStep, preset = null) {
   previews.forEach((u) => u && URL.revokeObjectURL(u));
   if (!res) return 0;
   const target = maxSize(res.targets.map((t) => t.group));
-  const stored = [];
+  const stored = [], failed = [];
   for (const p of probed) {
-    try { stored.push(await storeMedia(p.file, p.info, target, onStep)); } catch (e) { fail(e, p.file.name); }
+    try { stored.push(await storeMedia(p.file, p.info, target, onStep)); } catch (e) { failed.push({ ...p, error: e }); }
   }
   let n = 0;
   if (stored.length && res.targets.length) {
     try { n = await applyAssign(stored, res); } catch (e) { fail(e, 'שיבוץ'); }
   }
   onStep('');
+  if (failed.length) n += await failedUploads(failed, res, target, onStep, stored.length);
   const notes = [...new Set(stored.flatMap((m) => res.targets.map((t) => distortNote(m, t.group) || fitNote(m, t.group)).filter(Boolean)))];
   const loud = stored.some((m) => res.targets.some((t) => distorted(m, t.group)));
   toast(`נשמרו ${stored.length} קבצים בבנק${res.targets.length ? ` ושובצו ב-${res.targets.length} רשימות ניגון` : ''}${notes.length ? '. ' + notes.join(' · ') : ''}`, loud ? 10000 : notes.length ? 7000 : 4000);
   return stored.length + n;
+}
+
+// Files that did not upload (or whose video could not be compressed): each with its error and
+// "נסה שוב", which uploads just that file to the same playlists, slots and settings.
+// The files that did upload are already saved. Resolves to how many were saved on retry.
+function failedUploads(failed, res, target, onStep, okCount) {
+  const msg = (e) => (e && e.message) || String(e);
+  const inner = h`<form method="dialog"><h2 style="margin:0">${failed.length === 1 ? 'קובץ אחד לא הועלה' : failed.length + ' קבצים לא הועלו'}</h2>
+    <div class="small muted">${okCount ? okCount + ' קבצים אחרים נשמרו. ' : ''}הקבצים האלה לא נכנסו לבנק ולא שובצו.</div>
+    <div class="dlist">${failed.map((f, i) => h`<div class="drow" data-i="${i}"><span style="flex:1"><b>${esc(f.file.name)}</b>
+      <span class="small bad" data-msg style="display:block">${esc(msg(f.error))}</span></span>
+      <button type="button" data-retry>נסה שוב</button></div>`).join('')}</div>
+    <div class="small" data-step></div>
+    <div class="row"><button value="close" formnovalidate>סגירה</button></div></form>`;
+  let saved = 0;
+  return openDialog(inner, (d, done) => {
+    const step = (s) => { $('[data-step]', d).textContent = s; onStep(s); };
+    $$('[data-retry]', d).forEach((b) => {
+      b.onclick = async () => {
+        const row = b.closest('[data-i]'), f = failed[+row.dataset.i];
+        $$('[data-retry]', d).forEach((x) => { x.disabled = true; });
+        try {
+          const m = await storeMedia(f.file, f.info, target, step);
+          saved++;
+          if (res.targets.length) await applyAssign([m], res);
+          row.innerHTML = h`<span style="flex:1"><b>${esc(f.file.name)}</b> <span class="tag ok">הועלה</span></span>`;
+        } catch (e) {
+          $('[data-msg]', row).textContent = msg(e);
+        }
+        step('');
+        $$('[data-retry]', d).forEach((x) => { x.disabled = false; });
+        if (!$$('[data-retry]', d).length) { toast('כל הקבצים הועלו'); done(saved); }
+      };
+    });
+    $('form', d).onsubmit = (e) => { e.preventDefault(); done(saved); };
+  }, 'wide').then((v) => v || saved);
 }
 
 // Pick graphics from the bank, shown in the playlist's shape.
@@ -920,8 +973,12 @@ async function bankPage() {
           <span class="tag ${u.length ? 'ok' : ''}" title="${esc(u.join('\n'))}">${u.length ? 'בשימוש ב-' + u.length + ' סלוטים' : 'לא בשימוש'}</span>
           <div class="row actions"><button data-a="assign">שבץ</button><button data-a="rename">שם</button><a class="btn" href="${esc(mediaUrl(m.file_path))}" target="_blank" rel="noopener">צפייה</a><span class="spacer"></span><button class="icon danger" data-a="del" title="מחיקה">🗑</button></div>
         </div></article>`;
-    }).join('') || h`<div class="empty">${media.length ? 'אין גרפיקות שמתאימות לחיפוש.' : '<b>הבנק ריק</b><br>העלה קבצים בכפתור למעלה, או ישירות לסלוט ברשימת ניגון.'}</div>`;
+    }).join('') || (media.length
+      ? '<div class="empty"><b>לא נמצאו גרפיקות</b><br><button type="button" data-clear>ניקוי הסינון</button></div>'
+      : '<div class="empty"><b>עוד לא הועלו גרפיקות</b><br><label class="btn primary">העלאה<input type="file" accept="image/*,video/mp4,video/*" multiple hidden data-up></label></div>');
     drawBar(list);
+    if ($('[data-clear]')) $('[data-clear]').onclick = () => $('#fclear').click();
+    if ($('[data-up]')) $('[data-up]').onchange = (e) => $('#bup').onchange(e);
     $$('[data-m]').forEach((el) => {
       const m = media.find((x) => x.id === el.dataset.m);
       $('[data-sel]', el).onchange = (e) => { e.target.checked ? selected.add(m.id) : selected.delete(m.id); el.classList.toggle('sel', e.target.checked); drawBar(list); };
@@ -1205,6 +1262,7 @@ async function loadMe(session) {
   if (me && me.id === session.user.id) return me;
   const { data } = await db.from('profiles').select('*').eq('user_id', session.user.id).maybeSingle();
   me = { id: session.user.id, role: data ? data.role : 'none', name: data ? data.name : '', blocked: data ? data.blocked : false };
+  if (me.role === 'admin') dropFiles([]); // files left over from an upload that failed offline
   return me;
 }
 async function route() {

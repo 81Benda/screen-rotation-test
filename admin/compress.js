@@ -1,6 +1,5 @@
-// Video compression in the browser (ffmpeg.wasm), so heavy videos play smoothly on the
-// slow screen players. The pilot played smoothly at 540x960 / 0.3 Mbps; a 1920x1080 /
-// 15 Mbps video was slow. Target: H.264 at the screen's size, about 4 Mbps at 1080p.
+// Video re-encoding in the browser (ffmpeg.wasm), so every video plays smoothly on the slow
+// screen players. See MAX_VIDEO_PIXELS below for the numbers.
 import { FFmpeg } from './vendor/ffmpeg/index.js';
 import { toBlobURL } from './vendor/ffmpeg-util/index.js';
 
@@ -26,28 +25,43 @@ function getFFmpeg(onStep) {
 // Bits per second of a video file.
 export const bitrate = (sizeBytes, durationSec) => (durationSec > 0 ? (sizeBytes * 8) / durationSec : 0);
 
-// Should this video be compressed before it goes to the screens?
-// info: {width, height, duration, size}; target: {width, height} of the screens (may be empty)
+// What the screen players can decode smoothly. Measured on the LCB2K (Chrome 73):
+// 540x960 at 0.3 Mbps played smoothly; 1920x1080 at 4.4 Mbps played at 9 frames per second
+// with 168 dropped frames and stuck starts. So every video is re-encoded to at most about
+// 0.52 million pixels (960x540, or the same area in the screen's shape), 25 frames per second,
+// H.264 Baseline (no B-frames, no CABAC: the cheapest to decode), about 1.3 Mbps.
+// The player stretches it to the full screen; on an LED screen the difference is hard to see.
+export const MAX_VIDEO_PIXELS = 960 * 540;
+const MAX_FPS = 25;
+const kbpsFor = (w, h) => Math.round(Math.max(500, Math.min(2000, (w * h * MAX_FPS * 0.1) / 1000)));
+
+// The size a video is encoded to: no bigger than the screen, no more than MAX_VIDEO_PIXELS,
+// same shape as the video, even numbers.
+export function videoSize(info, target) {
+  let w = info.width || 960, h = info.height || 540;
+  const tw = target && target.width, th = target && target.height;
+  if (tw && th && (w > tw || h > th)) { const k = Math.min(tw / w, th / h); w *= k; h *= k; }
+  if (w * h > MAX_VIDEO_PIXELS) { const k = Math.sqrt(MAX_VIDEO_PIXELS / (w * h)); w *= k; h *= k; }
+  w = Math.max(2, Math.round(w)); h = Math.max(2, Math.round(h));
+  return { width: w - (w % 2), height: h - (h % 2) };
+}
+
+// Should this video be re-encoded before it goes to the screens?
+// info: {width, height, duration, size}; target: {width, height} of the screens (may be empty).
+// Videos this page already encoded pass; anything bigger or heavier is re-encoded.
 export function needsCompression(info, target) {
-  const bps = bitrate(info.size, info.duration);
   const pixels = (info.width || 0) * (info.height || 0);
-  const maxBps = Math.max(1.5e6, (pixels / (1920 * 1080)) * 5e6); // ~5 Mbps for 1080p
-  if (bps > maxBps) return true;
+  if (pixels > MAX_VIDEO_PIXELS * 1.05) return true;
+  if (bitrate(info.size, info.duration) > kbpsFor(info.width || 960, info.height || 540) * 1000 * 1.35) return true;
   if (target && target.width && target.height && info.width > target.width * 1.05 && info.height > target.height * 1.05) return true;
   return false;
 }
 
-// Returns a new File (MP4, H.264, no sound).
+// Returns a new File (MP4, H.264 Baseline, no sound), easy for the screen players to decode.
 export async function compressVideo(file, info, target, onStep) {
   const ff = await getFFmpeg(onStep);
-  let w = info.width, h = info.height;
-  const tw = target && target.width, th = target && target.height;
-  if (tw && th && (w > tw || h > th)) {
-    const k = Math.min(tw / w, th / h);
-    w = Math.round(w * k); h = Math.round(h * k);
-  }
-  w -= w % 2; h -= h % 2;
-  const kbps = Math.round(Math.max(800, Math.min(4000, ((w * h) / (1920 * 1080)) * 4000)));
+  const { width: w, height: h } = videoSize(info, target);
+  const kbps = kbpsFor(w, h);
   const onProgress = ({ progress }) => {
     if (progress >= 0 && progress <= 1) onStep && onStep('מכווץ סרטון ' + Math.round(progress * 100) + '% (זה לוקח בערך פי 3-10 מאורך הסרטון)');
   };
@@ -59,7 +73,8 @@ export async function compressVideo(file, info, target, onStep) {
     const code = await ff.exec([
       '-i', inName,
       '-vf', `scale=${w}:${h}:flags=bicubic,format=yuv420p`,
-      '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'main', '-level', '4.0',
+      '-fpsmax', String(MAX_FPS),
+      '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'fastdecode', '-profile:v', 'baseline', '-level', '3.1',
       '-b:v', kbps + 'k', '-maxrate', Math.round(kbps * 1.3) + 'k', '-bufsize', kbps * 2 + 'k',
       '-g', '50', '-an', '-movflags', '+faststart',
       'out.mp4',

@@ -4,7 +4,7 @@
 
 -- ---------- tables ----------
 
--- A group = a set of screens that play the same loop in sync (e.g. "מלחה טוטמים").
+-- A group = a playlist ("רשימת ניגון"): screens of one size that play the same loop in sync.
 create table if not exists public.groups (
   id uuid primary key default gen_random_uuid(),
   name text not null,
@@ -222,3 +222,94 @@ begin
     create policy media_operators_select on storage.objects for select to authenticated using (bucket_id = 'media');
   end if;
 end $$;
+
+-- =====================================================================================
+-- v2 (PRD v0.3): playlists with a fixed screen size, and a graphics bank.
+-- "group" in the tables = "רשימת ניגון" (playlist) in the admin pages.
+-- Safe to run on a database that already has v1: it only adds, and keeps older admin pages
+-- and players working.
+-- =====================================================================================
+
+-- Every playlist has one screen size (all its screens are that size). Required in the
+-- admin pages; older playlists get the size of their first screen.
+alter table public.groups add column if not exists width int check (width is null or width between 1 and 20000);
+alter table public.groups add column if not exists height int check (height is null or height between 1 and 20000);
+alter table public.groups alter column fit set default 'fill';  -- graphics of another size are stretched to the screen
+update public.groups g set width = s.width, height = s.height
+from (select distinct on (group_id) group_id, width, height from public.screens
+      where width is not null and height is not null order by group_id, created_at) s
+where g.id = s.group_id and g.width is null;
+
+-- The graphics bank: every uploaded file, once, even when it plays in many slots.
+create table if not exists public.media (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  kind text not null check (kind in ('image', 'video')),
+  file_path text not null unique,  -- path inside the "media" storage bucket
+  poster_path text,                -- first frame of a video (jpg)
+  width int,
+  height int,
+  duration numeric,
+  size_bytes bigint,
+  created_at timestamptz not null default now()  -- upload date
+);
+create index if not exists media_created_idx on public.media(created_at);
+
+alter table public.media enable row level security;
+do $$
+begin
+  if not exists (select 1 from pg_policies where schemaname = 'public' and tablename = 'media' and policyname = 'operators_all') then
+    create policy operators_all on public.media for all to authenticated using (true) with check (true);
+  end if;
+end $$;
+
+-- A creative points at a bank file. Deleting the file from the bank deletes its creatives.
+-- The creative keeps a copy of the file fields (file_path, poster_path, size...), kept in step
+-- by the triggers below, so player_schedule did not need to change.
+alter table public.creatives add column if not exists media_id uuid references public.media(id) on delete cascade;
+create index if not exists creatives_media_idx on public.creatives(media_id);
+
+-- Files uploaded before the bank existed go into it, once each.
+insert into public.media (name, kind, file_path, poster_path, width, height, duration, size_bytes, created_at)
+select distinct on (file_path) name, kind, file_path, poster_path, width, height, duration, size_bytes, created_at
+from public.creatives where media_id is null
+order by file_path, created_at
+on conflict (file_path) do nothing;
+update public.creatives c set media_id = m.id
+from public.media m where c.media_id is null and m.file_path = c.file_path;
+
+-- New creative: with media_id, copy the file fields from the bank; without it (older admin
+-- pages), put its file in the bank.
+create or replace function public.creatives_link_media()
+returns trigger language plpgsql set search_path = public as $$
+declare m public.media;
+begin
+  if new.media_id is not null then
+    select * into m from public.media where id = new.media_id;
+    if not found then raise exception 'graphic % is not in the bank', new.media_id; end if;
+    new.kind := m.kind; new.file_path := m.file_path; new.poster_path := m.poster_path;
+    new.width := m.width; new.height := m.height; new.duration := m.duration; new.size_bytes := m.size_bytes;
+  elsif new.file_path is not null then
+    insert into public.media (name, kind, file_path, poster_path, width, height, duration, size_bytes)
+    values (new.name, new.kind, new.file_path, new.poster_path, new.width, new.height, new.duration, new.size_bytes)
+    on conflict (file_path) do update set file_path = excluded.file_path
+    returning id into new.media_id;
+  end if;
+  return new;
+end $$;
+drop trigger if exists creatives_link_media on public.creatives;
+create trigger creatives_link_media before insert on public.creatives
+for each row execute function public.creatives_link_media();
+
+-- A bank file changed (e.g. a video was compressed): every creative that uses it follows.
+create or replace function public.media_sync_creatives()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  update public.creatives set kind = new.kind, file_path = new.file_path, poster_path = new.poster_path,
+    width = new.width, height = new.height, duration = new.duration, size_bytes = new.size_bytes
+  where media_id = new.id;
+  return new;
+end $$;
+drop trigger if exists media_sync_creatives on public.media;
+create trigger media_sync_creatives after update of kind, file_path, poster_path, width, height, duration, size_bytes
+on public.media for each row execute function public.media_sync_creatives();

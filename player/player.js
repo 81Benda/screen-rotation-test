@@ -11,13 +11,15 @@
 //   in a group get the same schedule and the same server-corrected clock, so they show the
 //   same creative at the same moment, even right after the page is reloaded.
 // - Each creative shown is logged (proof of play) and sent with a heartbeat every minute.
+//   With no internet the log keeps the last 48 hours; if older plays have to be dropped, the
+//   dropped time range is reported, so the server counts it as "unknown" and not as black.
 //
 // URL: player/?s=<screen key>      demo without server: player/?demo=1
 // Extra: &debug=1 shows an info overlay, &dur=12 sets the demo images' seconds (demo only).
 (function () {
   'use strict';
 
-  var VERSION = 'p1.1';
+  var VERSION = 'p1.2';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -439,7 +441,20 @@
     }
   }
 
-  function startPlay(item) { endPlay(); playItem = item; playStart = now(); }
+  var bootPlayDone = false;
+  function startPlay(item) {
+    endPlay();
+    // The last picture that index.html put back on screen while the page loaded also counts as
+    // shown (slot and creative unknown), so a page reload is not counted as a black gap.
+    if (!bootPlayDone) {
+      bootPlayDone = true;
+      if (window.__bootPic && window.__navStart) {
+        var from = window.__navStart + (window.__bootPicMs || 0) + clockOffset, s = Math.round((now() - from) / 100) / 10;
+        if (s >= 0.5 && s < 600) recordPlay(null, null, from, s);
+      }
+    }
+    playItem = item; playStart = now();
+  }
   function endPlay() {
     if (!playItem) return;
     var s = Math.round((now() - playStart) / 100) / 10;
@@ -617,13 +632,44 @@
   }
 
   // ---------------------------------------------------------------- proof of play + heartbeat
-  var plays = lsJson('plays') || [];
+  // Kept compact in localStorage: ids once in a list, each play as [slot index, creative index, start ms, seconds].
+  // 48 hours of 10-second creatives (about 17,000 plays) take about 0.5MB.
+  var PLAYS_KEEP_MS = 48 * 3600 * 1000, PLAYS_MAX = 40000;
+  var plays = loadPlays(), playsLost = lsJson('plays_lost');
+  function loadPlays() {
+    var o = lsJson('plays'), out = [], i, r;
+    if (!o) return out;
+    if (o.length !== undefined) { // before p1.2: [{slot, creative, t, s}, ...]
+      for (i = 0; i < o.length; i++) if (o[i] && o[i].t) out.push([o[i].slot || null, o[i].creative || null, o[i].t, o[i].s]);
+      return out;
+    }
+    for (i = 0; i < (o.rows || []).length; i++) {
+      r = o.rows[i];
+      out.push([r[0] < 0 ? null : o.ids[r[0]], r[1] < 0 ? null : o.ids[r[1]], r[2], r[3]]);
+    }
+    return out;
+  }
+  function savePlays() {
+    var ids = [], at = {}, rows = [], i, p;
+    function idx(id) { if (!id) return -1; if (!(id in at)) { at[id] = ids.length; ids.push(id); } return at[id]; }
+    for (i = 0; i < plays.length; i++) { p = plays[i]; rows.push([idx(p[0]), idx(p[1]), p[2], p[3]]); }
+    lsSet('plays', JSON.stringify({ ids: ids, rows: rows }));
+  }
   function recordPlay(slot, creative, t, s) {
-    plays.push({ slot: slot, creative: creative, t: Math.round(t), s: s });
-    if (plays.length > 5000) plays.splice(0, plays.length - 5000);
+    plays.push([slot || null, creative || null, Math.round(t), Math.round(s * 10) / 10]);
+    var cut = 0, oldest = now() - PLAYS_KEEP_MS;
+    while (cut < plays.length && (plays[cut][2] < oldest || plays.length - cut > PLAYS_MAX)) cut++;
+    if (cut) {
+      var from = plays[0][2], last = plays[cut - 1], to = last[2] + Math.round((last[3] || 0) * 1000);
+      if (playsLost) { from = Math.min(from, playsLost.from); to = Math.max(to, playsLost.to); }
+      playsLost = { from: from, to: to, n: (playsLost ? playsLost.n : 0) + cut };
+      lsSet('plays_lost', JSON.stringify(playsLost));
+      plays.splice(0, cut);
+      if (hbBusy) cutWhileSending += cut;
+      log('proof of play: dropped ' + cut + ' old plays (no connection for too long)', true);
+    }
     savePlays();
   }
-  function savePlays() { lsSet('plays', JSON.stringify(plays)); }
 
   var mcMemo = null, mcAt = 0;
   function mediaCounts() {
@@ -673,22 +719,27 @@
       video_size: fps.w ? fps.w + 'x' + fps.h : null,
       boot_ms: firstPicMs,
       pending_plays: plays.length,
+      plays_lost: playsLost, // {from, to: epoch ms, n}: plays dropped before they could be sent
       window: window.innerWidth + 'x' + window.innerHeight,
       ua: navigator.userAgent
     };
   }
 
-  var hbBusy = false;
+  var hbBusy = false, cutWhileSending = 0;
   function heartbeat() {
     if (DEMO || hbBusy || !KEY || !CFG.supabaseUrl) return;
-    hbBusy = true;
-    var batch = plays.slice(0, 500);
-    rpc('player_heartbeat', { p_key: KEY, p_status: statusObj(), p_plays: batch }, function (err, data, sentAt, gotAt) {
+    hbBusy = true; cutWhileSending = 0;
+    var batch = plays.slice(0, 2000), sent = [], lostSent = playsLost, i, p;
+    for (i = 0; i < batch.length; i++) { p = batch[i]; sent.push({ slot: p[0], creative: p[1], t: p[2], s: p[3] }); }
+    rpc('player_heartbeat', { p_key: KEY, p_status: statusObj(), p_plays: sent }, function (err, data, sentAt, gotAt) {
       hbBusy = false;
       if (err || !data || data.error) return;
       learnClock(data.server_time, sentAt, gotAt);
-      plays.splice(0, batch.length);
+      // plays recorded while waiting were pushed at the end, so the first ones are the ones sent
+      // (less any of them that were dropped meanwhile to stay within 48 hours)
+      plays.splice(0, Math.max(0, batch.length - cutWhileSending));
       savePlays();
+      if (lostSent && playsLost === lostSent) { playsLost = null; lsSet('plays_lost', 'null'); }
     });
   }
 

@@ -199,3 +199,7 @@ button.danger-bg:hover{background:#b91c1c}
 .nowrot{display:flex;flex-wrap:wrap;gap:6px}
 @media (max-width:640px){.nowgrid{grid-template-columns:1fr}}
 @media (min-width:641px){.nowgrid.wide{grid-template-columns:repeat(auto-fill,minmax(520px,1fr))}}
+/* stretching more than 10%: how the graphic will look on this playlist's screens */
+.distort-preview{display:flex;align-items:center;gap:6px;margin-top:4px}
+.drow .offline{display:block;margin-top:2px}
+.warn-text{color:#b45309;background:#fef3c7;border-radius:8px;padding:6px 10px}

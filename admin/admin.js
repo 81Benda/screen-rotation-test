@@ -52,6 +52,7 @@ function fmtAgo(ms) {
   if (hrs < 48) return hrs + ' שעות';
   return Math.round(hrs / 24) + ' ימים';
 }
+const fmtSecs = (s) => (s < 90 ? Math.round(s) + ' שנ\'' : fmtAgo(s * 1000));
 
 // ---- playlist size
 const FITS = [['fill', 'מתיחה למידות המסך (ברירת מחדל)'], ['contain', 'שוליים, בלי עיוות'], ['cover', 'מילוי עם חיתוך']];
@@ -62,6 +63,18 @@ const fitCss = (g) => (g && FIT_SHORT[g.fit] ? g.fit : 'fill');
 const sameSize = (m, g) => !!sizeOf(g) && m.width === g.width && m.height === g.height;
 // "הותאם מ-1920×1080 ל-2560×640" when a graphic is not the playlist's size.
 const fitNote = (m, g) => (sizeOf(g) && m.width && m.height && !sameSize(m, g) ? 'הותאם מ-' + dimsText(m.width, m.height) + ' ל-' + dimsText(g.width, g.height) : '');
+// How much stretching to the playlist's size distorts a graphic: 0.25 = one side 25% wider than it should be.
+// Only a playlist that stretches (fit "fill", the default) distorts; margins and crop keep the shape.
+const MAX_DISTORTION = 0.1;
+function distortion(m, g) {
+  if (!sizeOf(g) || !m.width || !m.height || fitCss(g) !== 'fill') return 0;
+  const a = m.width / m.height, b = g.width / g.height;
+  return Math.max(a, b) / Math.min(a, b) - 1;
+}
+const distorted = (m, g) => distortion(m, g) > MAX_DISTORTION;
+const pct = (x) => Math.round(x * 100) + '%';
+// "עיוות 125%: מומלץ להעלות גרפיקה בגודל 2560×640" when stretching distorts more than 10%.
+const distortNote = (m, g) => (distorted(m, g) ? 'עיוות ' + pct(distortion(m, g)) + ': מומלץ להעלות גרפיקה בגודל ' + dimsText(g.width, g.height) : '');
 // A box with the playlist's shape that fits in maxW x maxH (a wide strip, a tall column...).
 function frameStyle(g, maxW, maxH) {
   const s = sizeOf(g) || { width: 16, height: 9 };
@@ -86,6 +99,12 @@ function screenState(s) {
 }
 
 async function confirmBox(text) { return window.confirm(text); }
+
+// Screens that will not hear about a removal until they are back online: a screen with no
+// connection keeps playing its local copy of the schedule.
+const offlineScreens = (screens) => screens.filter((s) => s.last_seen && screenState(s).cls === 'bad');
+const offlineText = (s) => s.name + ' (ללא תקשורת מאז ' + fmtDateTime(s.last_seen) + ')';
+const OFFLINE_WARN = 'במסכים האלה הגרפיקה תמשיך לרוץ עד שיחזרו לרשת';
 
 // A small form dialog. fields: [{name,label,type,value,options,min,max,required}]
 function formDialog(title, fields, okText = 'שמירה', intro = '') {
@@ -257,6 +276,14 @@ async function assignDialog(items, title, { allowEmpty = false, okText = 'שיב
   if (fail(gq.error || sq.error, 'טעינה')) return null;
   const groups = gq.data, slots = sq.data;
   const known = items.filter((m) => m.width && m.height);
+  // Stretching more than 10% is allowed, but loud: the worst graphic, drawn the way this playlist will show it.
+  const fitTag = (g, known, off) => {
+    const bad = known.filter((m) => distorted(m, g)).sort((a, b) => distortion(b, g) - distortion(a, g));
+    const base = (off === known.length ? 'גודל שונה' : off + ' בגודל שונה') + ': יותאם ל-' + dims(g.width, g.height) + ' (' + FIT_SHORT[fitCss(g)] + ')';
+    if (!bad.length) return h`<span class="tag">${base}</span>`;
+    return h`<span class="tag bad">לא מתאים${bad.length > 1 ? ' (' + bad.length + ')' : ''}: ${esc(distortNote(bad[0], g))}</span>
+      ${bad[0].src ? h`<span class="distort-preview">${frame(g, bad[0].src, 120, 60)}<span class="meta">כך זה ייראה</span></span>` : ''}`;
+  };
   const inner = h`<form method="dialog"><h2 style="margin:0">${esc(title)}</h2>
     <div class="small muted">${items.length === 1 ? esc(items[0].name) : items.length + ' גרפיקות: ' + esc(items.slice(0, 3).map((m) => m.name).join(', ')) + (items.length > 3 ? '...' : '')}${known.length === 1 && items.length === 1 ? ' · ' + dims(known[0].width, known[0].height) : ''}</div>
     <div class="label">לאילו רשימות ניגון${allowEmpty ? ' (אפשר גם לא לבחור, ואז הקבצים רק נשמרים בבנק)' : ''}</div>
@@ -265,7 +292,7 @@ async function assignDialog(items, title, { allowEmpty = false, okText = 'שיב
       const gs = slots.filter((s) => s.group_id === g.id);
       return h`<div class="pl-row" data-g="${g.id}">
         <label class="row nowrap"><input type="checkbox" data-pick><b class="name">${esc(g.name)}</b>${sizeChip(g)}</label>
-        ${off && sizeOf(g) ? h`<span class="tag warn">${off === known.length ? 'גודל שונה' : off + ' בגודל שונה'}: יותאם ל-${dims(g.width, g.height)} (${FIT_SHORT[fitCss(g)]})</span>` : ''}
+        ${off && sizeOf(g) ? fitTag(g, known, off) : ''}
         <select data-slot disabled>${gs.map((s, i) => h`<option value="${s.id}">סלוט ${i + 1}${s.label ? ': ' + esc(s.label) : ''}</option>`).join('')}<option value="new" ${gs.length ? '' : 'selected'}>+ סלוט חדש</option></select>
       </div>`;
     }).join('') || '<div class="muted">אין עדיין רשימות ניגון.</div>'}</div>
@@ -331,7 +358,9 @@ async function uploadToPlaylists(files, onStep, preset = null) {
   }
   onStep('');
   if (!probed.length) return 0;
-  const res = await assignDialog(probed.map((p) => ({ name: baseName(p.file.name), width: p.info.width, height: p.info.height })), 'העלאה ושיבוץ', { allowEmpty: !preset, okText: 'העלאה', preset });
+  const previews = probed.map((p) => { const b = p.file.type.startsWith('image/') ? p.file : p.info.poster; return b ? URL.createObjectURL(b) : ''; });
+  const res = await assignDialog(probed.map((p, i) => ({ name: baseName(p.file.name), width: p.info.width, height: p.info.height, src: previews[i] })), 'העלאה ושיבוץ', { allowEmpty: !preset, okText: 'העלאה', preset });
+  previews.forEach((u) => u && URL.revokeObjectURL(u));
   if (!res) return 0;
   const target = maxSize(res.targets.map((t) => t.group));
   const stored = [];
@@ -343,8 +372,9 @@ async function uploadToPlaylists(files, onStep, preset = null) {
     try { n = await applyAssign(stored, res); } catch (e) { fail(e, 'שיבוץ'); }
   }
   onStep('');
-  const notes = [...new Set(stored.flatMap((m) => res.targets.map((t) => fitNote(m, t.group)).filter(Boolean)))];
-  toast(`נשמרו ${stored.length} קבצים בבנק${res.targets.length ? ` ושובצו ב-${res.targets.length} רשימות ניגון` : ''}${notes.length ? '. ' + notes.join(' · ') : ''}`, notes.length ? 7000 : 4000);
+  const notes = [...new Set(stored.flatMap((m) => res.targets.map((t) => distortNote(m, t.group) || fitNote(m, t.group)).filter(Boolean)))];
+  const loud = stored.some((m) => res.targets.some((t) => distorted(m, t.group)));
+  toast(`נשמרו ${stored.length} קבצים בבנק${res.targets.length ? ` ושובצו ב-${res.targets.length} רשימות ניגון` : ''}${notes.length ? '. ' + notes.join(' · ') : ''}`, loud ? 10000 : notes.length ? 7000 : 4000);
   return stored.length + n;
 }
 
@@ -364,7 +394,7 @@ async function bankPicker(group) {
       const q = $('[data-q]', d).value.trim().toLowerCase();
       $('[data-list]', d).innerHTML = all.filter((m) => !q || m.name.toLowerCase().includes(q)).map((m) => h`<label class="pick ${chosen.has(m.id) ? 'on' : ''}" data-m="${m.id}">
         <input type="checkbox" ${chosen.has(m.id) ? 'checked' : ''}>${frame(group, thumbOf(m), 150, 110)}
-        <span class="name small">${esc(m.name)}</span><span class="meta">${dims(m.width, m.height)}${sameSize(m, group) ? '' : ' · יותאם'}</span></label>`).join('') || '<div class="muted">אין גרפיקות.</div>';
+        <span class="name small">${esc(m.name)}</span><span class="meta">${dims(m.width, m.height)}${sameSize(m, group) ? '' : distorted(m, group) ? ' · <span class="bad">עיוות ' + pct(distortion(m, group)) + '</span>' : ' · יותאם'}</span></label>`).join('') || '<div class="muted">אין גרפיקות.</div>';
       $$('[data-m]', d).forEach((el) => {
         $('input', el).onchange = (e) => { e.target.checked ? chosen.add(el.dataset.m) : chosen.delete(el.dataset.m); el.classList.toggle('on', e.target.checked); $('[data-n]', d).textContent = chosen.size ? 'נבחרו ' + chosen.size : ''; };
       });
@@ -466,7 +496,8 @@ async function groupPage(id) {
   function creativeWarnings(c) {
     const w = [];
     const note = fitNote(c, group);
-    if (note) w.push(['', note]);
+    if (distorted(c, group)) w.push(['warn', note + ' · ' + distortNote(c, group)]);
+    else if (note) w.push(['', note]);
     if (c.kind === 'video' && c.play_seconds && c.duration && Number(c.play_seconds) < c.duration - 0.2) w.push(['warn', 'הסרטון ייחתך אחרי ' + c.play_seconds + ' שנ\'']);
     if (heavyVideo(c)) w.push(['bad', 'כבד מדי לנגן (' + dimsText(c.width, c.height) + ', ' + (bitrate(c.size_bytes, c.duration) / 1e6).toFixed(1) + ' Mbps) – ייתקע על המסך. לחץ "כיווץ"']);
     if (c.end_date && c.end_date < today) w.push(['', 'הסתיים']);
@@ -773,7 +804,7 @@ async function removeEverywhere(c) {
   const groupIds = [...new Set(sq.data.map((x) => x.group_id))];
   const [gq, scq, allSlots] = await Promise.all([
     db.from('groups').select('id,name').in('id', groupIds),
-    db.from('screens').select('id,group_id,name').in('group_id', groupIds).order('name'),
+    db.from('screens').select('id,group_id,name,last_seen').in('group_id', groupIds).order('name'),
     db.from('slots').select('id,group_id,position').in('group_id', groupIds).order('position'),
   ]);
   if (fail(gq.error || scq.error || allSlots.error, 'טעינה')) return;
@@ -782,14 +813,17 @@ async function removeEverywhere(c) {
     const sl = sq.data.find((x) => x.id === p.slot_id) || {};
     const g = gq.data.find((x) => x.id === sl.group_id) || {};
     return { id: p.id, here: p.id === c.id, group: g.name || '', slot: 'סלוט ' + slotNo(sl) + (sl.label ? ': ' + sl.label : ''),
-      screens: scq.data.filter((x) => x.group_id === sl.group_id).map((x) => x.name) };
+      screens: scq.data.filter((x) => x.group_id === sl.group_id).map((x) => x.name),
+      offline: offlineScreens(scq.data.filter((x) => x.group_id === sl.group_id)) };
   }).sort((a, b) => b.here - a.here || a.group.localeCompare(b.group));
   const many = rows.length > 1;
   const inner = h`<form method="dialog"><h2 style="margin:0">הסרת "${esc(c.name)}"</h2>
     <div class="small muted">${many ? `הגרפיקה הזו מתנגנת ב-${rows.length} מקומות. היא תרד מהמסכים האלה תוך כ-2 דקות. הקובץ נשאר בבנק.` : 'הגרפיקה תרד מהמסכים של הרשימה הזו תוך כ-2 דקות. הקובץ נשאר בבנק.'}</div>
     <div class="dlist">${rows.map((r) => h`<label class="drow"><input type="checkbox" data-id="${r.id}" checked>
       <span><b>${esc(r.group)}</b> › ${esc(r.slot)}${r.here ? ' <span class="tag">כאן</span>' : ''}
-      <span class="meta" style="display:block">${r.screens.length ? 'מסכים: ' + esc(r.screens.join(', ')) : 'אין מסכים ברשימה'}</span></span></label>`).join('')}</div>
+      <span class="meta" style="display:block">${r.screens.length ? 'מסכים: ' + esc(r.screens.join(', ')) : 'אין מסכים ברשימה'}</span>
+      ${r.offline.length ? h`<span class="tag warn offline">${esc(r.offline.map(offlineText).join(', '))}</span>` : ''}</span></label>`).join('')}</div>
+    ${rows.some((r) => r.offline.length) ? h`<div class="small warn-text"><b>שים לב:</b> ${OFFLINE_WARN}.</div>` : ''}
     <div class="row"><button class="primary danger-bg" value="ok" data-go>הסרה</button><button value="cancel" formnovalidate>ביטול</button></div></form>`;
   const ids = await openDialog(inner, (d, done) => {
     const count = () => { const n = $$('[data-id]:checked', d).length; $('[data-go]', d).textContent = n === rows.length && many ? 'הסרה מכל ' + n + ' המקומות' : 'הסרה (' + n + ')'; $('[data-go]', d).disabled = !n; };
@@ -803,7 +837,8 @@ async function removeEverywhere(c) {
   }, 'wide');
   if (!ids || !ids.length) return;
   const { error } = await db.from('creatives').delete().in('id', ids);
-  if (!fail(error, 'הסרה')) { toast(`הוסר מ-${ids.length} מקומות. המסכים יתעדכנו תוך כ-2 דקות`, 4000); route(); }
+  const left = rows.filter((r) => ids.includes(r.id)).reduce((n, r) => n + r.offline.length, 0);
+  if (!fail(error, 'הסרה')) { toast(`הוסר מ-${ids.length} מקומות. המסכים המחוברים יתעדכנו תוך כ-2 דקות${left ? `. ${left} מסכים ללא תקשורת יתעדכנו כשיחזרו לרשת` : ''}`, left ? 7000 : 4000); route(); }
 }
 
 // ------------------------------------------------------------------ graphics bank
@@ -925,6 +960,19 @@ async function assignFromBank(items, preset = null) {
 
 // Delete from the bank, for good: first a list to confirm (graphics in use start unticked when
 // deleting many), then one more confirmation if any of them is playing now.
+// The offline screens of every playlist where these bank graphics play now. null = load failed.
+async function offlineScreensOfMedia(mediaIds) {
+  const cq = await db.from('creatives').select('slot_id').in('media_id', mediaIds);
+  if (fail(cq.error, 'טעינה')) return null;
+  const slotIds = [...new Set(cq.data.map((c) => c.slot_id))];
+  if (!slotIds.length) return [];
+  const sq = await db.from('slots').select('group_id').in('id', slotIds);
+  if (fail(sq.error, 'טעינה')) return null;
+  const scq = await db.from('screens').select('id,name,last_seen').in('group_id', [...new Set(sq.data.map((s) => s.group_id))]).order('name');
+  if (fail(scq.error, 'טעינה')) return null;
+  return offlineScreens(scq.data);
+}
+
 async function deleteMedia(items, uses) {
   if (!items.length) return;
   const many = items.length > 1;
@@ -952,7 +1000,10 @@ async function deleteMedia(items, uses) {
   const inUse = chosen.filter((m) => (uses[m.id] || []).length);
   if (inUse.length) {
     const where = inUse.flatMap((m) => (uses[m.id] || []).map((u) => '• ' + m.name + ': ' + u)).slice(0, 15).join('\n');
-    if (!(await confirmBox(`${inUse.length} מהגרפיקות משובצות עכשיו:\n${where}\n\nהן יירדו מכל הסלוטים ומהמסכים (תוך כ-2 דקות), והקבצים יימחקו סופית. להמשיך?`))) return;
+    const off = await offlineScreensOfMedia(inUse.map((m) => m.id));
+    if (off === null) return;
+    const offText = off.length ? `\n\nשים לב: ${OFFLINE_WARN}:\n${off.slice(0, 15).map((s) => '• ' + offlineText(s)).join('\n')}${off.length > 15 ? '\n...' : ''}` : '';
+    if (!(await confirmBox(`${inUse.length} מהגרפיקות משובצות עכשיו:\n${where}\n\nהן יירדו מכל הסלוטים ומהמסכים המחוברים (תוך כ-2 דקות), והקבצים יימחקו סופית.${offText}\n\nלהמשיך?`))) return;
   }
   try {
     for (let i = 0; i < chosen.length; i += 100) {
@@ -970,9 +1021,18 @@ async function deleteMedia(items, uses) {
 
 // ------------------------------------------------------------------ screen status
 async function statusPage(params) {
-  const [g, s] = await Promise.all([db.from('groups').select('id,name,width,height').order('name'), db.from('screens').select('*').order('name')]);
+  const [g, s, gq] = await Promise.all([db.from('groups').select('id,name,width,height').order('name'), db.from('screens').select('*').order('name'), db.rpc('screen_gaps', { p_days: 7 })]);
   if (fail(g.error || s.error, 'טעינה')) return;
   const groups = Object.fromEntries(g.data.map((x) => [x.id, x]));
+  // Black-screen gaps from proof of play. Missing (an older database) = no column data, not an error.
+  const gaps = gq.error ? null : Object.fromEntries((gq.data || []).map((x) => [x.screen_id, x]));
+  const gapCell = (x) => {
+    if (!gaps) return '<span class="muted">—</span>';
+    const r = gaps[x.id];
+    if (!r || (!r.gaps && !r.unknown)) return x.last_seen ? '<span class="ok">0</span>' : '';
+    return (r.gaps ? h`<span class="bad">${r.gaps}</span><div class="meta">סה"כ ${fmtSecs(r.gap_seconds)}, הארוך ${fmtSecs(r.longest_seconds)}</div>` : '<span class="ok">0</span>')
+      + (r.unknown ? h`<div class="meta" title="המסך היה מנותק יותר מ-48 שעות, וחלק מרשומות הוכחת השידור לא נשמרו">${r.unknown} לא ידוע</div>` : '');
+  };
   const gf = params.get('g') || '';
   const order = { bad: 0, warn: 1, '': 2, ok: 3 };
   const rows = s.data.filter((x) => !gf || x.group_id === gf).map((x) => ({ ...x, st: screenState(x) }))
@@ -981,8 +1041,8 @@ async function statusPage(params) {
   app.innerHTML = h`<div class="row"><h1>מצב מסכים</h1><span class="spacer"></span>
       <select id="gf"><option value="">כל רשימות הניגון</option>${g.data.map((x) => h`<option value="${x.id}" ${x.id === gf ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
       <span class="chip"><span class="dot ${rows.length ? (okN === rows.length ? 'ok' : 'warn') : ''}"></span>${okN}/${rows.length} מחוברים</span><button id="refresh">רענון</button></div>
-    <p class="small muted">כל מסך מדווח לבד כל דקה. "ללא תקשורת" = המסך לא דיווח. ייתכן שהוא עדיין מנגן מהזיכרון המקומי, אבל אין לנו דרך לדעת.</p>
-    <div class="tablewrap"><table class="status"><thead><tr><th>מסך</th><th>רשימת ניגון</th><th>מצב</th><th>דיווח אחרון</th><th>מציג עכשיו</th><th>סרטון</th><th>גרסה</th><th>שגיאה אחרונה</th></tr></thead><tbody>
+    <p class="small muted">כל מסך מדווח לבד כל דקה. "ללא תקשורת" = המסך לא דיווח. ייתכן שהוא עדיין מנגן מהזיכרון המקומי, אבל אין לנו דרך לדעת. "חורים" = הפסקות של יותר משנייה בין קריאייטיבים ב-7 הימים האחרונים, לפי הוכחת השידור. היעד: 0.</p>
+    <div class="tablewrap"><table class="status"><thead><tr><th>מסך</th><th>רשימת ניגון</th><th>מצב</th><th>דיווח אחרון</th><th>מציג עכשיו</th><th>סרטון</th><th>גרסה</th><th title="הפסקות של יותר משנייה בין קריאייטיבים, לפי הוכחת השידור">חורים (7 ימים)</th><th>שגיאה אחרונה</th></tr></thead><tbody>
     ${rows.map((x) => {
       const ls = x.last_status || {};
       const grp = groups[x.group_id];
@@ -994,8 +1054,9 @@ async function statusPage(params) {
         <td data-l="מציג עכשיו" class="small">${ls.showing ? esc((ls.showing.slot || '') + ': ' + ls.showing.creative) : ''}</td>
         <td data-l="סרטון" class="small">${ls.video_fps != null ? esc(ls.video_fps + ' פריימים לשנייה') : ''}</td>
         <td data-l="גרסה" class="small muted">${esc(ls.v || '')}${ls.media ? h`<div>קבצים ${ls.media.ready}/${ls.media.total}</div>` : ''}</td>
+        <td data-l="חורים (7 ימים)" class="small">${gapCell(x)}</td>
         <td data-l="שגיאה אחרונה" class="small">${lastErr ? h`<span class="bad">${esc(lastErr)}</span>` : ''}${ls.errors ? h`<div class="meta">סה"כ ${ls.errors}</div>` : ''}</td></tr>`;
-    }).join('') || '<tr><td colspan="8" class="muted">אין מסכים.</td></tr>'}</tbody></table></div>`;
+    }).join('') || '<tr><td colspan="9" class="muted">אין מסכים.</td></tr>'}</tbody></table></div>`;
   $('#refresh').onclick = route;
   $('#gf').onchange = (e) => { location.hash = '#/status' + (e.target.value ? '?g=' + e.target.value : ''); };
 }

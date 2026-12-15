@@ -1,5 +1,7 @@
 // Admin pages for the screen rotation system (Hebrew, right to left).
 // Runs in a modern browser (PC or phone) and talks to Supabase directly.
+// Words: a "group" in the database is a "רשימת ניגון" (playlist) on screen. Every playlist
+// has one screen size, and all previews of it are drawn at that size.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 import { needsCompression, compressVideo, bitrate } from './compress.js';
 
@@ -25,31 +27,67 @@ function fail(error, what) {
   toast('שגיאה ' + (what ? '(' + what + ') ' : '') + (error.message || error));
   return true;
 }
+const TZ = 'Asia/Jerusalem';
 const ilDate = (d) => (d ? d.split('-').reverse().join('.') : '');
-const todayIL = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date());
-const fmtTime = (ms) => new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date(ms));
-const fmtDateTime = (iso) => (iso ? new Intl.DateTimeFormat('he-IL', { timeZone: 'Asia/Jerusalem', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(iso)) : '');
+const todayIL = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date());
+const dayIL = (iso) => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date(iso));
+const fmtTime = (ms) => new Intl.DateTimeFormat('he-IL', { timeZone: TZ, hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date(ms));
+const fmtDateTime = (iso) => (iso ? new Intl.DateTimeFormat('he-IL', { timeZone: TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(iso)) : '');
 const mediaUrl = (path) => (path ? db.storage.from('media').getPublicUrl(path).data.publicUrl : '');
+const thumbOf = (m) => mediaUrl(m.kind === 'video' ? m.poster_path || '' : m.file_path);
 const playerUrl = (key) => new URL('../player/?s=' + key, location.href).href;
 const fmtSize = (b) => (b > 1048576 ? (b / 1048576).toFixed(1) + 'MB' : Math.round((b || 0) / 1024) + 'KB');
+const dimsText = (w, hh) => '⁦' + (w || '?') + '×' + (hh || '?') + '⁩';
 const dims = (w, hh) => `<bdi dir="ltr">${w || '?'}×${hh || '?'}</bdi>`;
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : 'x' + Date.now().toString(16) + Math.random().toString(16).slice(2));
+const baseName = (n) => n.replace(/\.[^.]+$/, '');
+function fmtAgo(ms) {
+  const m = Math.round(ms / 60000);
+  if (m < 60) return m + ' דק\'';
+  const hrs = Math.round(m / 60);
+  if (hrs < 48) return hrs + ' שעות';
+  return Math.round(hrs / 24) + ' ימים';
+}
+
+// ---- playlist size
+const FITS = [['fill', 'מתיחה למידות המסך (ברירת מחדל)'], ['contain', 'שוליים, בלי עיוות'], ['cover', 'מילוי עם חיתוך']];
+const FIT_SHORT = { fill: 'מתיחה', contain: 'שוליים', cover: 'מילוי עם חיתוך' };
+const sizeOf = (g) => (g && g.width && g.height ? { width: g.width, height: g.height } : null);
+const sizeChip = (g) => (sizeOf(g) ? h`<span class="chip size">${dims(g.width, g.height)}</span>` : '<span class="chip warn">בלי גודל מסך</span>');
+const fitCss = (g) => (g && FIT_SHORT[g.fit] ? g.fit : 'fill');
+const sameSize = (m, g) => !!sizeOf(g) && m.width === g.width && m.height === g.height;
+// "הותאם מ-1920×1080 ל-2560×640" when a graphic is not the playlist's size.
+const fitNote = (m, g) => (sizeOf(g) && m.width && m.height && !sameSize(m, g) ? 'הותאם מ-' + dimsText(m.width, m.height) + ' ל-' + dimsText(g.width, g.height) : '');
+// A box with the playlist's shape that fits in maxW x maxH (a wide strip, a tall column...).
+function frameStyle(g, maxW, maxH) {
+  const s = sizeOf(g) || { width: 16, height: 9 };
+  const ar = s.width / s.height;
+  let w = maxW, hh = maxW / ar;
+  if (hh > maxH) { hh = maxH; w = maxH * ar; }
+  return `width:${Math.max(8, Math.round(w))}px;height:${Math.max(8, Math.round(hh))}px`;
+}
+// A graphic drawn the way the screens of this playlist will show it.
+const frame = (g, src, maxW, maxH, extra = '') => h`<span class="frame" style="${frameStyle(g, maxW, maxH)}">${src ? h`<img loading="lazy" src="${esc(src)}" alt="" style="object-fit:${fitCss(g)}">` : ''}${extra}</span>`;
+const maxSize = (groups) => {
+  const s = groups.map(sizeOf).filter(Boolean);
+  return s.length ? { width: Math.max(...s.map((x) => x.width)), height: Math.max(...s.map((x) => x.height)) } : null;
+};
 
 function screenState(s) {
-  if (!s.last_seen) return { cls: '', text: 'לא התחבר עדיין' };
-  const ago = (Date.now() - new Date(s.last_seen).getTime()) / 1000;
-  if (ago < 180) return { cls: 'ok', text: 'מחובר' };
-  if (ago < 900) return { cls: 'warn', text: 'לא דיווח ' + Math.round(ago / 60) + ' דקות' };
-  return { cls: 'bad', text: 'לא מחובר מאז ' + fmtDateTime(s.last_seen) };
+  if (!s.last_seen) return { cls: '', text: 'לא התחבר עדיין', off: null };
+  const ago = Date.now() - new Date(s.last_seen).getTime();
+  if (ago < 180000) return { cls: 'ok', text: 'מחובר', off: null };
+  if (ago < 900000) return { cls: 'warn', text: 'לא דיווח ' + Math.round(ago / 60000) + ' דקות', off: ago };
+  return { cls: 'bad', text: 'ללא תקשורת', off: ago };
 }
 
 async function confirmBox(text) { return window.confirm(text); }
 
 // A small form dialog. fields: [{name,label,type,value,options,min,max,required}]
-function formDialog(title, fields, okText = 'שמירה') {
+function formDialog(title, fields, okText = 'שמירה', intro = '') {
   return new Promise((resolve) => {
     const d = document.createElement('dialog');
-    d.innerHTML = h`<form method="dialog"><h2 style="margin:0">${esc(title)}</h2>
+    d.innerHTML = h`<form method="dialog"><h2 style="margin:0">${esc(title)}</h2>${intro ? h`<div class="small muted">${intro}</div>` : ''}
       ${fields.map((f) => f.type === 'select'
         ? h`<label class="f">${esc(f.label)}<select name="${f.name}">${f.options.map(([v, l]) => h`<option value="${esc(v)}" ${String(v) === String(f.value) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`
         : h`<label class="f">${esc(f.label)}<input name="${f.name}" type="${f.type || 'text'}" value="${esc(f.value ?? '')}" ${f.min != null ? 'min="' + f.min + '"' : ''} ${f.max != null ? 'max="' + f.max + '"' : ''} ${f.required ? 'required' : ''} ${f.placeholder ? 'placeholder="' + esc(f.placeholder) + '"' : ''}></label>`).join('')}
@@ -59,6 +97,21 @@ function formDialog(title, fields, okText = 'שמירה') {
       const out = d.returnValue === 'ok' ? Object.fromEntries(new FormData(d.querySelector('form'))) : null;
       d.remove(); resolve(out);
     });
+    d.showModal();
+  });
+}
+
+// A dialog with its own content. mount(dialog, done) wires it; done(value) closes it.
+function openDialog(inner, mount, cls = '') {
+  return new Promise((resolve) => {
+    const d = document.createElement('dialog');
+    if (cls) d.className = cls;
+    d.innerHTML = inner;
+    document.body.appendChild(d);
+    let result = null;
+    const done = (v) => { result = v; d.close(); };
+    d.addEventListener('close', () => { d.remove(); resolve(result); });
+    mount(d, done);
     d.showModal();
   });
 }
@@ -99,7 +152,7 @@ function planner(group, slots, creatives) {
     return (byDay[day] = { act, P, D, starts });
   }
   return (t) => {
-    const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date(t));
+    const day = new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date(t));
     const cyc = cycle(day);
     if (!cyc.act.length) return null;
     const g = Math.floor(t / cyc.D), r = t - g * cyc.D;
@@ -115,7 +168,7 @@ function planner(group, slots, creatives) {
   };
 }
 
-// ------------------------------------------------------------------ media upload
+// ------------------------------------------------------------------ media: probe and upload to the bank
 function probeImage(file) {
   return new Promise((resolve, reject) => {
     const u = URL.createObjectURL(file), im = new Image();
@@ -145,42 +198,173 @@ function probeVideo(file) {
   });
 }
 
-// The largest screen size in a group: videos are shrunk to it.
-const screenTarget = (screens) => {
-  const s = screens.filter((x) => x.width && x.height);
-  return s.length ? { width: Math.max(...s.map((x) => x.width)), height: Math.max(...s.map((x) => x.height)) } : { width: 1920, height: 1920 };
-};
-
-async function uploadCreative(file, group, slot, onStep, target) {
+async function probeFile(file) {
   const isVideo = /^video\//.test(file.type) || /\.(mp4|m4v|mov|webm)$/i.test(file.name);
   const isImage = /^image\//.test(file.type) || /\.(jpe?g|png|gif|webp)$/i.test(file.name);
   if (!isVideo && !isImage) throw new Error('סוג קובץ לא נתמך: ' + file.name);
-  onStep('בודק ' + file.name);
-  let info = isVideo ? await probeVideo(file) : await probeImage(file);
+  const info = isVideo ? await probeVideo(file) : await probeImage(file);
+  return { ...info, isVideo };
+}
+
+// Puts one file in the bank (storage + media row) and returns the media row.
+// Heavy videos are shrunk first, to the target screen size.
+async function storeMedia(file, info, target, onStep) {
+  const isVideo = info.isVideo;
+  const name = baseName(file.name);
   if (isVideo && needsCompression({ ...info, size: file.size }, target)) {
     const poster = info.poster;
     file = await compressVideo(file, info, target, onStep);
-    info = { ...(await probeVideo(file)), poster };
+    info = { ...(await probeVideo(file)), poster, isVideo };
   }
   const id = uuid();
   const ext = (file.name.split('.').pop() || (isVideo ? 'mp4' : 'jpg')).toLowerCase();
-  const path = `${group.id}/${id}.${ext}`;
+  const path = `bank/${id}.${ext}`;
   onStep('מעלה ' + file.name + ' (' + fmtSize(file.size) + ')');
   let { error } = await db.storage.from('media').upload(path, file, { contentType: file.type || undefined, upsert: false, cacheControl: '31536000' });
   if (error) throw error;
   let posterPath = null;
   if (isVideo && info.poster) {
-    posterPath = `${group.id}/${id}-poster.jpg`;
+    posterPath = `bank/${id}-poster.jpg`;
     ({ error } = await db.storage.from('media').upload(posterPath, info.poster, { contentType: 'image/jpeg', upsert: false, cacheControl: '31536000' }));
     if (error) posterPath = null;
   }
   const row = {
-    slot_id: slot.id, name: file.name.replace(/\.[^.]+$/, ''), kind: isVideo ? 'video' : 'image',
-    file_path: path, poster_path: posterPath, width: info.width, height: info.height,
-    duration: isVideo ? info.duration : null, size_bytes: file.size,
+    name, kind: isVideo ? 'video' : 'image', file_path: path, poster_path: posterPath,
+    width: info.width, height: info.height, duration: isVideo ? info.duration : null, size_bytes: file.size,
   };
-  ({ error } = await db.from('creatives').insert(row));
-  if (error) throw error;
+  const res = await db.from('media').insert(row).select().single();
+  if (res.error) { await db.storage.from('media').remove([path, posterPath].filter(Boolean)); throw res.error; }
+  return res.data;
+}
+
+// Creatives that point at bank files. The database copies the file fields from the bank.
+function creativeRows(items, slotId, settings = {}) {
+  return items.map((m) => ({ slot_id: slotId, media_id: m.id, name: m.name, kind: m.kind, file_path: m.file_path, ...settings }));
+}
+
+// ------------------------------------------------------------------ assign to playlists (upload and bank)
+// Choose playlists, a slot in each (or a new one), and the settings that apply to all of them.
+// items: [{name,width,height}]. Returns {targets:[{group,slot}], settings} or null.
+async function assignDialog(items, title, { allowEmpty = false, okText = 'שיבוץ' } = {}) {
+  const [gq, sq] = await Promise.all([db.from('groups').select('*').order('name'), db.from('slots').select('id,group_id,position,label').order('position')]);
+  if (fail(gq.error || sq.error, 'טעינה')) return null;
+  const groups = gq.data, slots = sq.data;
+  const known = items.filter((m) => m.width && m.height);
+  const inner = h`<form method="dialog"><h2 style="margin:0">${esc(title)}</h2>
+    <div class="small muted">${items.length === 1 ? esc(items[0].name) : items.length + ' גרפיקות: ' + esc(items.slice(0, 3).map((m) => m.name).join(', ')) + (items.length > 3 ? '...' : '')}${known.length === 1 && items.length === 1 ? ' · ' + dims(known[0].width, known[0].height) : ''}</div>
+    <div class="label">לאילו רשימות ניגון${allowEmpty ? ' (אפשר גם לא לבחור, ואז הקבצים רק נשמרים בבנק)' : ''}</div>
+    <div class="pl-list">${groups.map((g) => {
+      const off = known.filter((m) => !sameSize(m, g)).length;
+      const gs = slots.filter((s) => s.group_id === g.id);
+      return h`<div class="pl-row" data-g="${g.id}">
+        <label class="row nowrap"><input type="checkbox" data-pick><b class="name">${esc(g.name)}</b>${sizeChip(g)}</label>
+        ${off && sizeOf(g) ? h`<span class="tag warn">${off === known.length ? 'גודל שונה' : off + ' בגודל שונה'}: יותאם ל-${dims(g.width, g.height)} (${FIT_SHORT[fitCss(g)]})</span>` : ''}
+        <select data-slot disabled>${gs.map((s, i) => h`<option value="${s.id}">סלוט ${i + 1}${s.label ? ': ' + esc(s.label) : ''}</option>`).join('')}<option value="new" ${gs.length ? '' : 'selected'}>+ סלוט חדש</option></select>
+      </div>`;
+    }).join('') || '<div class="muted">אין עדיין רשימות ניגון.</div>'}</div>
+    <div class="label">הגדרות (חלות על כל הרשימות שנבחרו)</div>
+    <div class="fields two">
+      <label>מתאריך<input type="date" name="start_date"></label>
+      <label>עד תאריך<input type="date" name="end_date"></label>
+      <label>זמן ניגון (שניות)<input type="number" name="play_seconds" min="1" max="600" step="0.5" placeholder="תמונה: ברירת מחדל, סרטון: אורכו"></label>
+      <label>משקל (בסלוט לפי משקלים)<input type="number" name="weight" min="1" max="100" value="1"></label>
+    </div>
+    <div class="small bad" data-err></div>
+    <div class="row"><button class="primary" value="ok">${esc(okText)}</button><button value="cancel" formnovalidate>ביטול</button></div></form>`;
+  return openDialog(inner, (d, done) => {
+    $$('.pl-row', d).forEach((row) => {
+      const cb = $('[data-pick]', row), sel = $('[data-slot]', row);
+      cb.onchange = () => { sel.disabled = !cb.checked; row.classList.toggle('on', cb.checked); };
+    });
+    $('form', d).onsubmit = (e) => {
+      if (e.submitter && e.submitter.value !== 'ok') return;
+      e.preventDefault();
+      const f = Object.fromEntries(new FormData(e.target));
+      const targets = $$('.pl-row', d).filter((r) => $('[data-pick]', r).checked)
+        .map((r) => ({ group: groups.find((g) => g.id === r.dataset.g), slot: $('[data-slot]', r).value }));
+      const err = (t) => { $('[data-err]', d).textContent = t; };
+      if (!targets.length && !allowEmpty) return err('בחר לפחות רשימת ניגון אחת');
+      if (f.start_date && f.end_date && f.end_date < f.start_date) return err('תאריך הסיום לפני תאריך ההתחלה');
+      const ps = f.play_seconds === '' ? null : Math.max(1, Math.min(600, Math.round(parseFloat(f.play_seconds) * 10) / 10 || 10));
+      done({ targets, settings: { start_date: f.start_date || null, end_date: f.end_date || null, play_seconds: ps, weight: Math.max(1, Math.min(100, parseInt(f.weight, 10) || 1)) } });
+    };
+  }, 'wide');
+}
+
+// Creates the creatives (and new slots) chosen in assignDialog. Returns how many were made.
+async function applyAssign(items, res) {
+  let n = 0;
+  for (const t of res.targets) {
+    let slotId = t.slot;
+    if (slotId === 'new') {
+      const mx = await db.from('slots').select('position').eq('group_id', t.group.id).order('position', { ascending: false }).limit(1);
+      if (mx.error) throw mx.error;
+      const pos = mx.data.length ? mx.data[0].position + 1 : 1;
+      const ins = await db.from('slots').insert({ group_id: t.group.id, position: pos, label: items.length === 1 ? items[0].name : '' }).select('id').single();
+      if (ins.error) throw ins.error;
+      slotId = ins.data.id;
+    }
+    const { error } = await db.from('creatives').insert(creativeRows(items, slotId, res.settings));
+    if (error) throw error;
+    n += items.length;
+  }
+  return n;
+}
+
+// Upload files to the bank and, optionally, to several playlists at once.
+async function uploadToPlaylists(files, onStep) {
+  const probed = [];
+  for (const file of Array.from(files || [])) {
+    try { onStep('בודק ' + file.name); probed.push({ file, info: await probeFile(file) }); } catch (e) { fail(e, file.name); }
+  }
+  onStep('');
+  if (!probed.length) return 0;
+  const res = await assignDialog(probed.map((p) => ({ name: baseName(p.file.name), width: p.info.width, height: p.info.height })), 'העלאה ושיבוץ', { allowEmpty: true, okText: 'העלאה' });
+  if (!res) return 0;
+  const target = maxSize(res.targets.map((t) => t.group));
+  const stored = [];
+  for (const p of probed) {
+    try { stored.push(await storeMedia(p.file, p.info, target, onStep)); } catch (e) { fail(e, p.file.name); }
+  }
+  let n = 0;
+  if (stored.length && res.targets.length) {
+    try { n = await applyAssign(stored, res); } catch (e) { fail(e, 'שיבוץ'); }
+  }
+  onStep('');
+  toast(`נשמרו ${stored.length} קבצים בבנק${res.targets.length ? ` ושובצו ב-${res.targets.length} רשימות ניגון` : ''}`, 4000);
+  return stored.length + n;
+}
+
+// Pick graphics from the bank, shown in the playlist's shape.
+async function bankPicker(group) {
+  const mq = await db.from('media').select('*').order('created_at', { ascending: false });
+  if (fail(mq.error, 'טעינת הבנק')) return null;
+  const all = mq.data;
+  const inner = h`<form method="dialog"><h2 style="margin:0">בחירה מהבנק</h2>
+    <div class="small muted">כך זה ייראה ב"${esc(group.name)}" (${dims(group.width, group.height)}, ${FIT_SHORT[fitCss(group)]})</div>
+    <input type="search" data-q placeholder="חיפוש לפי שם">
+    <div class="picker" data-list></div>
+    <div class="row"><button class="primary" value="ok">הוספה לסלוט</button><button value="cancel" formnovalidate>ביטול</button><span class="small muted" data-n></span></div></form>`;
+  return openDialog(inner, (d, done) => {
+    const chosen = new Set();
+    const draw = () => {
+      const q = $('[data-q]', d).value.trim().toLowerCase();
+      $('[data-list]', d).innerHTML = all.filter((m) => !q || m.name.toLowerCase().includes(q)).map((m) => h`<label class="pick ${chosen.has(m.id) ? 'on' : ''}" data-m="${m.id}">
+        <input type="checkbox" ${chosen.has(m.id) ? 'checked' : ''}>${frame(group, thumbOf(m), 150, 110)}
+        <span class="name small">${esc(m.name)}</span><span class="meta">${dims(m.width, m.height)}${sameSize(m, group) ? '' : ' · יותאם'}</span></label>`).join('') || '<div class="muted">אין גרפיקות.</div>';
+      $$('[data-m]', d).forEach((el) => {
+        $('input', el).onchange = (e) => { e.target.checked ? chosen.add(el.dataset.m) : chosen.delete(el.dataset.m); el.classList.toggle('on', e.target.checked); $('[data-n]', d).textContent = chosen.size ? 'נבחרו ' + chosen.size : ''; };
+      });
+    };
+    $('[data-q]', d).oninput = draw;
+    draw();
+    $('form', d).onsubmit = (e) => {
+      if (e.submitter && e.submitter.value !== 'ok') return;
+      e.preventDefault();
+      if (!chosen.size) return;
+      done(all.filter((m) => chosen.has(m.id)));
+    };
+  }, 'wide');
 }
 
 // ------------------------------------------------------------------ pages
@@ -204,6 +388,16 @@ function setupPage() {
     <p>צריך למלא את כתובת השרת והמפתח בקובץ <b>config.js</b> שבתיקייה הראשית. ההוראות נמצאות בקובץ SETUP.md.</p></div>`;
 }
 
+// Fields of the playlist form (new and settings).
+const playlistFields = (g = {}) => [
+  { name: 'name', label: 'שם (למשל מלחה טוטמים)', value: g.name || '', required: true },
+  { name: 'width', label: 'רוחב המסך בפיקסלים (למשל 1920, 2560, 480)', type: 'number', value: g.width || '', min: 1, max: 20000, required: true },
+  { name: 'height', label: 'גובה המסך בפיקסלים (למשל 1080, 640, 2048)', type: 'number', value: g.height || '', min: 1, max: 20000, required: true },
+  { name: 'slot_seconds', label: 'זמן ברירת מחדל לתמונה (שניות)', type: 'number', value: g.slot_seconds || 10, min: 2, max: 300 },
+  { name: 'fit', label: 'גרפיקה בגודל אחר מהמסך', type: 'select', value: g.fit || 'fill', options: FITS },
+];
+const playlistRow = (f) => ({ name: f.name, width: +f.width, height: +f.height, slot_seconds: +f.slot_seconds || 10, fit: f.fit });
+
 async function groupsPage() {
   const [g, s, sl, c] = await Promise.all([
     db.from('groups').select('*').order('name'),
@@ -213,29 +407,27 @@ async function groupsPage() {
   ]);
   if (fail(g.error || s.error || sl.error || c.error, 'טעינה')) return;
   const today = todayIL();
-  app.innerHTML = h`<div class="hero"><div><h1>קבוצות מסכים</h1>
-      <div class="muted small">קבוצה היא כמה מסכים שמציגים את אותו סבב באותו רגע, למשל כל הטוטמים במתחם אחד באותה רזולוציה.</div></div>
-      <span class="spacer"></span><button class="primary" id="addg">+ קבוצה חדשה</button></div>
+  app.innerHTML = h`<div class="hero"><div><h1>רשימות ניגון</h1>
+      <div class="muted small">רשימת ניגון היא כמה מסכים באותו גודל שמציגים את אותו סבב באותו רגע, למשל כל הטוטמים במתחם אחד.</div></div>
+      <span class="spacer"></span><a class="btn" href="#/bank">העלאה לכמה רשימות</a><button class="primary" id="addg">+ רשימת ניגון חדשה</button></div>
     <div class="grid">${g.data.map((grp) => {
       const scr = s.data.filter((x) => x.group_id === grp.id);
       const online = scr.filter((x) => screenState(x).cls === 'ok').length;
       const slots = sl.data.filter((x) => x.group_id === grp.id && x.enabled);
       const slotIds = new Set(slots.map((x) => x.id));
       const live = c.data.filter((x) => slotIds.has(x.slot_id) && x.enabled && !(x.end_date && x.end_date < today)).length;
-      return h`<a class="card groupcard" href="#/group/${grp.id}">
-        <div class="gname">${esc(grp.name)}</div>
-        <div class="chips"><span class="chip"><span class="dot ${scr.length ? (online === scr.length ? 'ok' : 'warn') : ''}"></span>${online}/${scr.length} מחוברים</span>
-          <span class="chip">${slots.length} סלוטים</span><span class="chip">${live} קריאייטיבים</span></div></a>`;
-    }).join('') || '<div class="empty"><b>עוד אין קבוצות</b><br>התחל ב"קבוצה חדשה".</div>'}</div>`;
+      return h`<div class="card groupcard" data-href="#/group/${grp.id}">
+        <div class="row nowrap"><a class="gname" href="#/group/${grp.id}">${esc(grp.name)}</a><span class="spacer"></span>${sizeChip(grp)}</div>
+        <div class="shape">${frame(grp, '', 220, 70)}</div>
+        <div class="chips"><a class="chip link" href="#/status?g=${grp.id}" title="מצב המסכים ברשימה"><span class="dot ${scr.length ? (online === scr.length ? 'ok' : 'warn') : ''}"></span>${online}/${scr.length} מחוברים</a>
+          <span class="chip">${slots.length} סלוטים</span><span class="chip">${live} קריאייטיבים</span></div></div>`;
+    }).join('') || '<div class="empty"><b>עוד אין רשימות ניגון</b><br>התחל ב"רשימת ניגון חדשה".</div>'}</div>`;
+  $$('[data-href]').forEach((el) => { el.onclick = (e) => { if (!e.target.closest('a')) location.hash = el.dataset.href; }; });
   $('#addg').onclick = async () => {
-    const f = await formDialog('קבוצה חדשה', [
-      { name: 'name', label: 'שם (למשל מלחה טוטמים)', required: true },
-      { name: 'slot_seconds', label: 'זמן ברירת מחדל לתמונה (שניות)', type: 'number', value: 10, min: 2, max: 300 },
-      { name: 'fit', label: 'התאמת תמונה למסך', type: 'select', value: 'contain', options: [['contain', 'התאמה עם שוליים'], ['cover', 'מילוי (חיתוך שוליים)'], ['fill', 'מתיחה']] },
-    ]);
+    const f = await formDialog('רשימת ניגון חדשה', playlistFields(), 'יצירה', 'כל המסכים ברשימה באותו גודל. הגודל קובע איך נראות כל התצוגות של הרשימה.');
     if (!f) return;
-    const { data, error } = await db.from('groups').insert({ name: f.name, slot_seconds: +f.slot_seconds || 10, fit: f.fit }).select().single();
-    if (!fail(error, 'יצירת קבוצה')) location.hash = '#/group/' + data.id;
+    const { data, error } = await db.from('groups').insert(playlistRow(f)).select().single();
+    if (!fail(error, 'יצירת רשימת ניגון')) location.hash = '#/group/' + data.id;
   };
 }
 
@@ -255,24 +447,20 @@ async function groupPage(id) {
     creatives = cq.data;
   }
   const today = todayIL();
-  const resolutions = [...new Set(screens.filter((s) => s.width && s.height).map((s) => '\u2066' + s.width + '×' + s.height + '\u2069'))];
+  const target = sizeOf(group) || maxSize(screens);
+  const heavyVideo = (c) => c.kind === 'video' && needsCompression({ width: c.width, height: c.height, duration: c.duration, size: c.size_bytes }, target);
 
   function creativeWarnings(c) {
     const w = [];
-    if (c.width && c.height && screens.length) {
-      const fits = screens.some((s) => s.width && s.height && Math.abs(c.width / c.height - s.width / s.height) < 0.02);
-      if (!fits && screens.some((s) => s.width)) w.push(['warn', 'יחס מידות שונה מהמסכים (' + resolutions.join(', ') + ')']);
-    }
+    const note = fitNote(c, group);
+    if (note) w.push(['', note]);
     if (c.kind === 'video' && c.play_seconds && c.duration && Number(c.play_seconds) < c.duration - 0.2) w.push(['warn', 'הסרטון ייחתך אחרי ' + c.play_seconds + ' שנ\'']);
-    if (c.kind === 'video' && needsCompression({ width: c.width, height: c.height, duration: c.duration, size: c.size_bytes }, screenTarget(screens))) {
-      w.push(['bad', 'סרטון כבד (' + (bitrate(c.size_bytes, c.duration) / 1e6).toFixed(1) + ' Mbps) – עלול להתנגן לאט. לחץ "כיווץ"']);
-    }
+    if (heavyVideo(c)) w.push(['bad', 'סרטון כבד (' + (bitrate(c.size_bytes, c.duration) / 1e6).toFixed(1) + ' Mbps) – עלול להתנגן לאט. לחץ "כיווץ"']);
     if (c.end_date && c.end_date < today) w.push(['', 'הסתיים']);
     else if (c.start_date && c.start_date > today) w.push(['', 'מתחיל ב-' + ilDate(c.start_date)]);
     return w;
   }
 
-  const thumbOf = (c) => mediaUrl(c.kind === 'video' ? c.poster_path || '' : c.file_path);
   const slotHtml = (s, i) => {
     const list = creatives.filter((c) => c.slot_id === s.id);
     const liveN = list.filter((c) => c.enabled && !(c.end_date && c.end_date < today)).length;
@@ -293,32 +481,33 @@ async function groupPage(id) {
       <div class="tiles">
       ${list.map((c) => {
         const w = creativeWarnings(c);
-        const heavy = c.kind === 'video' && needsCompression({ width: c.width, height: c.height, duration: c.duration, size: c.size_bytes }, screenTarget(screens));
         return h`<article class="tile ${c.enabled ? '' : 'off'}" data-cr="${c.id}">
           <a class="pic" href="${esc(mediaUrl(c.file_path))}" target="_blank" rel="noopener" title="צפייה בקובץ">
-            <img loading="lazy" src="${esc(thumbOf(c))}" alt="">
-            <span class="badge">${c.kind === 'video' ? '▶ ' : ''}${playSecs(c, group)} שנ'</span>
+            ${frame(group, thumbOf(c), 160, 130, h`<span class="badge">${c.kind === 'video' ? '▶ ' : ''}${playSecs(c, group)} שנ'</span>`)}
           </a>
           <div class="tile-body">
             <div class="row nowrap"><div class="name" title="${esc(c.name)}">${esc(c.name)}</div><span class="spacer"></span>
               <label class="switch sm" title="פעיל"><input type="checkbox" data-f="enabled" ${c.enabled ? 'checked' : ''}><span></span></label></div>
             <div class="meta">${c.kind === 'video' ? 'סרטון' : 'תמונה'} · ${dims(c.width, c.height)} · ${fmtSize(c.size_bytes)}</div>
             ${w.length ? h`<div class="tags">${w.map(([cls, t]) => h`<span class="tag ${cls}">${esc(t)}</span>`).join('')}</div>` : ''}
-            ${heavy ? '<button data-a="shrink" class="primary wide">כיווץ הסרטון</button>' : ''}
+            ${heavyVideo(c) ? '<button data-a="shrink" class="primary wide">כיווץ הסרטון</button>' : ''}
             <details><summary>זמנים ותאריכים</summary>
               <div class="fields">
                 <label>זמן ניגון (שניות)<input type="number" step="0.5" min="1" max="600" data-f="play_seconds" value="${c.play_seconds ?? ''}" placeholder="${playSecs({ ...c, play_seconds: null }, group)} (ברירת מחדל)"></label>
                 <label>מתאריך<input type="date" data-f="start_date" value="${c.start_date || ''}"></label>
                 <label>עד תאריך<input type="date" data-f="end_date" value="${c.end_date || ''}"></label>
                 ${s.rotation === 'weighted' ? h`<label>משקל<input type="number" min="1" max="100" data-f="weight" value="${c.weight}"></label>` : ''}
-                <button data-a="delcr" class="danger wide">מחיקת הקריאייטיב</button>
+                <button data-a="delcr" class="danger wide">הסרה מהסלוט</button>
               </div>
             </details>
           </div>
         </article>`;
       }).join('')}
-        <label class="tile add drop"><span class="plus">+</span><span>הוספת תמונה או סרטון</span><span class="meta">אפשר לגרור קבצים לכאן</span>
-          <input type="file" accept="image/*,video/mp4,video/*" multiple hidden data-a="upload"></label>
+        <div class="tile add">
+          <label class="drop"><span class="plus">+</span><span>העלאת תמונה או סרטון</span><span class="meta">נדרש: ${sizeOf(group) ? dims(group.width, group.height) : '?'} · אפשר לגרור לכאן</span>
+            <input type="file" accept="image/*,video/mp4,video/*" multiple hidden data-a="upload"></label>
+          <button data-a="frombank" class="wide">מהבנק</button>
+        </div>
       </div>
       <div class="progress small" data-progress></div>
     </section>`;
@@ -327,17 +516,20 @@ async function groupPage(id) {
   const onlineN = screens.filter((x) => screenState(x).cls === 'ok').length;
   const tab = sessionStorage.getItem('tab') === 'screens' ? 'screens' : 'content';
   app.innerHTML = h`
-    <div class="crumbs"><a href="#/groups">כל הקבוצות</a> ‹ ${esc(group.name)}</div>
+    <div class="crumbs"><a href="#/groups">כל רשימות הניגון</a> ‹ ${esc(group.name)}</div>
     <div class="hero">
       <div><h1>${esc(group.name)}</h1>
         <div class="chips">
-          <span class="chip"><span class="dot ${screens.length ? (onlineN === screens.length ? 'ok' : 'warn') : ''}"></span>${onlineN}/${screens.length} מסכים מחוברים</span>
+          ${sizeChip(group)}
+          <a class="chip link" href="#/status?g=${group.id}"><span class="dot ${screens.length ? (onlineN === screens.length ? 'ok' : 'warn') : ''}"></span>${onlineN}/${screens.length} מסכים מחוברים</a>
           <span class="chip">${slots.length} סלוטים</span>
           <span class="chip">תמונה ${group.slot_seconds} שנ' · סרטון לפי אורכו</span>
+          <span class="chip">גודל שונה: ${FIT_SHORT[fitCss(group)]}</span>
         </div></div>
       <span class="spacer"></span>
       <button id="editg">⚙ הגדרות</button>
     </div>
+    ${sizeOf(group) ? '' : '<div class="card notice">לרשימה הזו עוד אין גודל מסך. קבע אותו ב"הגדרות", כדי שהתצוגות וההתאמה של הגרפיקות יהיו לפי המסך.</div>'}
     <div class="tabs"><button data-tab="content" class="${tab === 'content' ? 'on' : ''}">תוכן וסבב</button><button data-tab="screens" class="${tab === 'screens' ? 'on' : ''}">מסכים (${screens.length})</button></div>
 
     <div data-pane="content" ${tab === 'content' ? '' : 'hidden'}>
@@ -353,9 +545,11 @@ async function groupPage(id) {
       <div class="grid">
       ${screens.map((s) => {
         const st = screenState(s), ls = s.last_status || {};
+        const wrong = sizeOf(group) && s.width && s.height && !sameSize(s, group);
         return h`<div class="card screen" data-screen="${s.id}">
           <div class="row nowrap"><span class="dot ${st.cls}"></span><b>${esc(s.name)}</b><span class="spacer"></span><span class="meta">${dims(s.width, s.height)}</span></div>
-          <div class="meta">${esc(st.text)}${s.vnnox_name ? ' · ' + esc(s.vnnox_name) : ''}</div>
+          ${wrong ? h`<div class="tag warn">גודל שונה מהרשימה (${dims(group.width, group.height)})</div>` : ''}
+          <div class="meta">${esc(st.text)}${st.off ? ' · ' + fmtAgo(st.off) : ''}${s.vnnox_name ? ' · ' + esc(s.vnnox_name) : ''}</div>
           ${ls.showing ? h`<div class="small">מציג: ${esc(ls.showing.creative)}</div>` : ''}
           ${ls.media ? h`<div class="meta">קבצים ${ls.media.ready}/${ls.media.total}${ls.video_fps != null ? ' · סרטון ' + ls.video_fps + ' פריימים לשנייה' : ''}${ls.errors ? ' · שגיאות ' + ls.errors : ''}</div>` : ''}
           <div class="row" style="margin-top:8px"><button class="primary" data-a="copy">העתק כתובת נגן</button><button data-a="editscreen">עריכה</button><button class="icon danger" data-a="delscreen" title="מחיקה">🗑</button></div>
@@ -374,7 +568,7 @@ async function groupPage(id) {
     };
   });
 
-  // live preview of the coming slots, same rules as the player
+  // live preview of the coming slots, same rules as the player, in the screen's shape
   const plan = planner(group, slots, creatives);
   const drawPreview = () => {
     const el = $('#preview');
@@ -388,7 +582,7 @@ async function groupPage(id) {
       if (!p) break;
       prevEnd = p.end;
       const c = p.creative;
-      items.push(h`<div class="pv ${k === 0 ? 'now' : ''}"><img src="${esc(mediaUrl(c.kind === 'video' ? c.poster_path || '' : c.file_path))}" alt="">
+      items.push(h`<div class="pv ${k === 0 ? 'now' : ''}">${frame(group, thumbOf(c), 200, 120)}
         <div class="pvname">${esc(p.slot.label || 'סלוט ' + (p.pos + 1))}</div><div class="t">${k === 0 ? 'עכשיו' : fmtTime(p.start)} · ${Math.round((p.end - p.start) / 100) / 10} שנ'</div></div>`);
     }
     el.innerHTML = items.join('');
@@ -398,21 +592,15 @@ async function groupPage(id) {
 
   // ---- events
   $('#editg').onclick = async () => {
-    const f = await formDialog('הגדרות קבוצה', [
-      { name: 'name', label: 'שם', value: group.name, required: true },
-      { name: 'slot_seconds', label: 'זמן ברירת מחדל לתמונה (שניות)', type: 'number', value: group.slot_seconds, min: 2, max: 300 },
-      { name: 'fit', label: 'התאמת תמונה למסך', type: 'select', value: group.fit, options: [['contain', 'התאמה עם שוליים'], ['cover', 'מילוי (חיתוך שוליים)'], ['fill', 'מתיחה']] },
-      { name: 'delete', label: 'למחיקת הקבוצה וכל התוכן שלה הקלד: מחק', placeholder: '' },
-    ]);
+    const f = await formDialog('הגדרות רשימת ניגון', [...playlistFields(group),
+      { name: 'delete', label: 'למחיקת הרשימה, הסלוטים והמסכים שלה הקלד: מחק (הגרפיקות נשארות בבנק)', placeholder: '' }]);
     if (!f) return;
     if (f.delete === 'מחק') {
-      const paths = creatives.flatMap((c) => [c.file_path, c.poster_path].filter(Boolean));
       const { error } = await db.from('groups').delete().eq('id', group.id);
-      if (fail(error, 'מחיקה')) return;
-      if (paths.length) await db.storage.from('media').remove(paths);
-      location.hash = '#/groups'; return;
+      if (!fail(error, 'מחיקה')) location.hash = '#/groups';
+      return;
     }
-    const { error } = await db.from('groups').update({ name: f.name, slot_seconds: +f.slot_seconds || 10, fit: f.fit }).eq('id', group.id);
+    const { error } = await db.from('groups').update(playlistRow(f)).eq('id', group.id);
     if (!fail(error, 'שמירה')) { toast('נשמר. המסכים יתעדכנו תוך כ-2 דקות'); route(); }
   };
 
@@ -422,15 +610,25 @@ async function groupPage(id) {
     if (!fail(error, 'הוספת סלוט')) route();
   };
 
-  $('#addscreen').onclick = async () => {
-    const f = await formDialog('מסך חדש', [
-      { name: 'name', label: 'שם המסך', required: true },
-      { name: 'vnnox_name', label: 'שם הנגן ב-Vnnox (לא חובה)' },
-      { name: 'width', label: 'רוחב (פיקסלים)', type: 'number', value: screens[0]?.width || '', min: 1, max: 10000 },
-      { name: 'height', label: 'גובה (פיקסלים)', type: 'number', value: screens[0]?.height || '', min: 1, max: 10000 },
+  const screenForm = async (title, s) => {
+    const f = await formDialog(title, [
+      { name: 'name', label: 'שם המסך', value: s.name || '', required: true },
+      { name: 'vnnox_name', label: 'שם הנגן ב-Vnnox (לא חובה)', value: s.vnnox_name || '' },
+      { name: 'width', label: 'רוחב (פיקסלים)', type: 'number', value: s.width || group.width || '', min: 1, max: 20000 },
+      { name: 'height', label: 'גובה (פיקסלים)', type: 'number', value: s.height || group.height || '', min: 1, max: 20000 },
+      ...(s.id ? [{ name: 'newkey', label: 'כתובת נגן חדשה (אם הכתובת דלפה)', type: 'select', value: 'no', options: [['no', 'להשאיר'], ['yes', 'ליצור כתובת חדשה (צריך לעדכן ב-Vnnox)']] }] : []),
     ]);
-    if (!f) return;
-    const { error } = await db.from('screens').insert({ group_id: group.id, name: f.name, vnnox_name: f.vnnox_name || null, width: +f.width || null, height: +f.height || null });
+    if (!f) return null;
+    const row = { name: f.name, vnnox_name: f.vnnox_name || null, width: +f.width || null, height: +f.height || null };
+    if (sizeOf(group) && row.width && row.height && !sameSize(row, group)
+      && !(await confirmBox(`שים לב: המסך בגודל ${dimsText(row.width, row.height)}, והרשימה בגודל ${dimsText(group.width, group.height)}. כל המסכים ברשימה צריכים להיות באותו גודל. לשמור בכל זאת?`))) return null;
+    if (f.newkey === 'yes') row.player_key = uuid().replace(/-/g, '');
+    return row;
+  };
+  $('#addscreen').onclick = async () => {
+    const row = await screenForm('מסך חדש', {});
+    if (!row) return;
+    const { error } = await db.from('screens').insert({ group_id: group.id, ...row });
     if (!fail(error, 'הוספת מסך')) route();
   };
 
@@ -458,12 +656,9 @@ async function groupPage(id) {
     $('[data-a=down]', el).onclick = () => swap(1);
     $('[data-a=delslot]', el).onclick = async () => {
       const list = creatives.filter((c) => c.slot_id === s.id);
-      if (!(await confirmBox(`למחוק את הסלוט${list.length ? ' ואת ' + list.length + ' הקריאייטיבים שבו' : ''}?`))) return;
+      if (!(await confirmBox(`למחוק את הסלוט${list.length ? ' ואת ' + list.length + ' הקריאייטיבים שבו' : ''}? הגרפיקות עצמן נשארות בבנק.`))) return;
       const { error } = await db.from('slots').delete().eq('id', s.id);
-      if (fail(error, 'מחיקה')) return;
-      const paths = list.flatMap((c) => [c.file_path, c.poster_path].filter(Boolean));
-      if (paths.length) await db.storage.from('media').remove(paths);
-      route();
+      if (!fail(error, 'מחיקה')) route();
     };
     // creatives
     $$('[data-cr]', el).forEach((row) => {
@@ -490,13 +685,15 @@ async function groupPage(id) {
           const res = await fetch(mediaUrl(c.file_path));
           if (!res.ok) throw new Error('הורדה נכשלה ' + res.status);
           const orig = new File([await res.blob()], c.name + '.mp4', { type: 'video/mp4' });
-          const out = await compressVideo(orig, { width: c.width, height: c.height, duration: c.duration }, screenTarget(screens), (t) => { prog.textContent = t; });
+          const out = await compressVideo(orig, { width: c.width, height: c.height, duration: c.duration }, target, (t) => { prog.textContent = t; });
           const info = await probeVideo(out);
-          const path = `${group.id}/${uuid()}.mp4`;
+          const path = `bank/${uuid()}.mp4`;
           prog.textContent = 'מעלה (' + fmtSize(out.size) + ')';
           let { error } = await db.storage.from('media').upload(path, out, { contentType: 'video/mp4', upsert: false, cacheControl: '31536000' });
           if (error) throw error;
-          ({ error } = await db.from('creatives').update({ file_path: path, width: info.width, height: info.height, duration: info.duration, size_bytes: out.size }).eq('id', c.id));
+          const upd = { file_path: path, width: info.width, height: info.height, duration: info.duration, size_bytes: out.size };
+          // The bank file changes, so every slot that uses it gets the smaller video.
+          ({ error } = c.media_id ? await db.from('media').update(upd).eq('id', c.media_id) : await db.from('creatives').update(upd).eq('id', c.id));
           if (error) throw error;
           await db.storage.from('media').remove([c.file_path]);
           toast(`הסרטון כווץ מ-${fmtSize(c.size_bytes)} ל-${fmtSize(out.size)}. המסכים יתעדכנו תוך כ-2 דקות`, 5000);
@@ -504,30 +701,43 @@ async function groupPage(id) {
         } catch (e) { fail(e, 'כיווץ'); shrink.disabled = false; prog.textContent = ''; }
       };
       $('[data-a=delcr]', row).onclick = async () => {
-        if (!(await confirmBox(`למחוק את "${c.name}"?`))) return;
+        if (!(await confirmBox(`להסיר את "${c.name}" מהסלוט? הגרפיקה נשארת בבנק.`))) return;
         const { error } = await db.from('creatives').delete().eq('id', c.id);
-        if (fail(error, 'מחיקה')) return;
-        await db.storage.from('media').remove([c.file_path, c.poster_path].filter(Boolean));
-        route();
+        if (!fail(error, 'הסרה')) route();
       };
     });
-    // upload (button or drag and drop)
+    // upload (button or drag and drop), or pick from the bank
     const input = $('[data-a=upload]', el), drop = $('.drop', el), prog = $('[data-progress]', el);
     const doUpload = async (files) => {
       files = Array.from(files || []);
       if (!files.length) return;
       let ok = 0;
+      const notes = [];
       for (const file of files) {
-        try { await uploadCreative(file, group, s, (t) => { prog.textContent = t; }, screenTarget(screens)); ok++; }
-        catch (e) { fail(e, file.name); }
+        try {
+          prog.textContent = 'בודק ' + file.name;
+          const info = await probeFile(file);
+          const m = await storeMedia(file, info, target, (t) => { prog.textContent = t; });
+          const { error } = await db.from('creatives').insert(creativeRows([m], s.id));
+          if (error) throw error;
+          const note = fitNote(m, group);
+          if (note) notes.push(note);
+          ok++;
+        } catch (e) { fail(e, file.name); }
       }
       prog.textContent = '';
-      if (ok) { toast(`הועלו ${ok} קבצים`); route(); }
+      if (ok) { toast(`הועלו ${ok} קבצים${notes.length ? '. ' + notes[0] : ''}`, notes.length ? 6000 : 2600); route(); }
     };
     input.onchange = () => doUpload(input.files);
     drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('hover'); };
     drop.ondragleave = () => drop.classList.remove('hover');
     drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('hover'); doUpload(e.dataTransfer.files); };
+    $('[data-a=frombank]', el).onclick = async () => {
+      const picked = await bankPicker(group);
+      if (!picked) return;
+      const { error } = await db.from('creatives').insert(creativeRows(picked, s.id));
+      if (!fail(error, 'הוספה מהבנק')) { toast(`נוספו ${picked.length} גרפיקות מהבנק`); route(); }
+    };
   });
 
   $$('[data-screen]').forEach((tr) => {
@@ -538,17 +748,9 @@ async function groupPage(id) {
       catch (e) { window.prompt('העתק את הכתובת:', url); }
     };
     $('[data-a=editscreen]', tr).onclick = async () => {
-      const f = await formDialog('עריכת מסך', [
-        { name: 'name', label: 'שם המסך', value: s.name, required: true },
-        { name: 'vnnox_name', label: 'שם הנגן ב-Vnnox', value: s.vnnox_name || '' },
-        { name: 'width', label: 'רוחב', type: 'number', value: s.width || '', min: 1, max: 10000 },
-        { name: 'height', label: 'גובה', type: 'number', value: s.height || '', min: 1, max: 10000 },
-        { name: 'newkey', label: 'כתובת נגן חדשה (אם הכתובת דלפה)', type: 'select', value: 'no', options: [['no', 'להשאיר'], ['yes', 'ליצור כתובת חדשה (צריך לעדכן ב-Vnnox)']] },
-      ]);
-      if (!f) return;
-      const upd = { name: f.name, vnnox_name: f.vnnox_name || null, width: +f.width || null, height: +f.height || null };
-      if (f.newkey === 'yes') upd.player_key = uuid().replace(/-/g, '');
-      const { error } = await db.from('screens').update(upd).eq('id', s.id);
+      const row = await screenForm('עריכת מסך', s);
+      if (!row) return;
+      const { error } = await db.from('screens').update(row).eq('id', s.id);
       if (!fail(error, 'שמירה')) route();
     };
     $('[data-a=delscreen]', tr).onclick = async () => {
@@ -559,39 +761,220 @@ async function groupPage(id) {
   });
 }
 
-async function statusPage() {
-  const [g, s] = await Promise.all([db.from('groups').select('id,name').order('name'), db.from('screens').select('*').order('name')]);
+// ------------------------------------------------------------------ graphics bank
+let bankFilter = { q: '', kind: '', size: '', from: '', to: '', use: '' };
+
+async function bankPage() {
+  const [mq, cq, sq, gq] = await Promise.all([
+    db.from('media').select('*').order('created_at', { ascending: false }),
+    db.from('creatives').select('id,media_id,slot_id'),
+    db.from('slots').select('id,group_id,position,label'),
+    db.from('groups').select('id,name,width,height,fit').order('name'),
+  ]);
+  if (fail(mq.error || cq.error || sq.error || gq.error, 'טעינת הבנק')) return;
+  const media = mq.data;
+  const groups = Object.fromEntries(gq.data.map((g) => [g.id, g]));
+  // where each graphic plays: "רשימה › סלוט 2: ברוסטר"
+  const slotName = {};
+  for (const g of gq.data) {
+    sq.data.filter((s) => s.group_id === g.id).sort((a, b) => a.position - b.position)
+      .forEach((s, i) => { slotName[s.id] = g.name + ' › סלוט ' + (i + 1) + (s.label ? ': ' + s.label : ''); });
+  }
+  const uses = {};
+  for (const c of cq.data) if (c.media_id) (uses[c.media_id] = uses[c.media_id] || []).push(slotName[c.slot_id] || 'סלוט');
+  const sizes = [...new Set(media.filter((m) => m.width).map((m) => m.width + 'x' + m.height))].sort();
+  const selected = new Set();
+  const F = bankFilter;
+
+  app.innerHTML = h`<div class="hero"><div><h1>בנק גרפיקות</h1>
+      <div class="muted small">כל קובץ שעלה למערכת נמצא כאן פעם אחת, גם אם הוא משובץ בכמה סלוטים. משבצים מכאן בלי להעלות שוב.</div></div>
+      <span class="spacer"></span>
+      <label class="btn primary">+ העלאה ושיבוץ לכמה רשימות<input type="file" accept="image/*,video/mp4,video/*" multiple hidden id="bup"></label></div>
+    <div class="progress small" id="bprog"></div>
+    <div class="card toolbar">
+      <input type="search" id="fq" placeholder="חיפוש לפי שם, למשל ברוסטר" value="${esc(F.q)}">
+      <select id="fkind"><option value="">כל הסוגים</option><option value="image" ${F.kind === 'image' ? 'selected' : ''}>תמונות</option><option value="video" ${F.kind === 'video' ? 'selected' : ''}>סרטונים</option></select>
+      <select id="fsize"><option value="">כל הגדלים</option>${sizes.map((s) => h`<option value="${s}" ${F.size === s ? 'selected' : ''}>${dimsText(...s.split('x'))}</option>`).join('')}</select>
+      <select id="fuse"><option value="">בשימוש ולא בשימוש</option><option value="used" ${F.use === 'used' ? 'selected' : ''}>רק בשימוש</option><option value="unused" ${F.use === 'unused' ? 'selected' : ''}>רק לא בשימוש</option></select>
+      <label class="small muted">הועלה מ-<input type="date" id="ffrom" value="${F.from}"></label>
+      <label class="small muted">עד<input type="date" id="fto" value="${F.to}"></label>
+      <button id="fclear" class="link">ניקוי</button>
+    </div>
+    <div class="selbar row" id="selbar"></div>
+    <div class="bank" id="bank"></div>`;
+
+  const matches = () => media.filter((m) => {
+    if (F.q && !m.name.toLowerCase().includes(F.q.toLowerCase())) return false;
+    if (F.kind && m.kind !== F.kind) return false;
+    if (F.size && m.width + 'x' + m.height !== F.size) return false;
+    const n = (uses[m.id] || []).length;
+    if (F.use === 'used' && !n) return false;
+    if (F.use === 'unused' && n) return false;
+    const day = dayIL(m.created_at);
+    if (F.from && day < F.from) return false;
+    if (F.to && day > F.to) return false;
+    return true;
+  });
+
+  const drawBar = (list) => {
+    $('#selbar').innerHTML = h`<span class="small muted">${list.length} מתוך ${media.length} גרפיקות</span>
+      ${list.length ? h`<button id="selall" class="link">בחירת כל ${list.length} התוצאות</button>` : ''}
+      ${selected.size ? h`<b class="small">נבחרו ${selected.size}</b><button id="selnone" class="link">ביטול בחירה</button>
+        <span class="spacer"></span><button class="primary" id="assign">שבץ למסכים</button><button class="danger" id="delsel">מחיקה...</button>` : ''}`;
+    if ($('#selall')) $('#selall').onclick = () => { list.forEach((m) => selected.add(m.id)); draw(); };
+    if ($('#selnone')) $('#selnone').onclick = () => { selected.clear(); draw(); };
+    if ($('#assign')) $('#assign').onclick = () => assignFromBank(media.filter((m) => selected.has(m.id)));
+    if ($('#delsel')) $('#delsel').onclick = () => deleteMedia(media.filter((m) => selected.has(m.id)), uses);
+  };
+
+  function draw() {
+    const list = matches();
+    $('#bank').innerHTML = list.map((m) => {
+      const u = uses[m.id] || [];
+      return h`<article class="bcard ${selected.has(m.id) ? 'sel' : ''}" data-m="${m.id}">
+        <label class="bpic"><input type="checkbox" data-sel ${selected.has(m.id) ? 'checked' : ''}><img loading="lazy" src="${esc(thumbOf(m))}" alt="">${m.kind === 'video' ? h`<span class="badge">▶ ${Math.round(m.duration || 0)} שנ'</span>` : ''}</label>
+        <div class="tile-body">
+          <div class="name" title="${esc(m.name)}">${esc(m.name)}</div>
+          <div class="meta">${m.kind === 'video' ? 'סרטון' : 'תמונה'} · ${dims(m.width, m.height)} · ${fmtSize(m.size_bytes)}</div>
+          <div class="meta">הועלה ${ilDate(dayIL(m.created_at))}</div>
+          <span class="tag ${u.length ? 'ok' : ''}" title="${esc(u.join('\n'))}">${u.length ? 'בשימוש ב-' + u.length + ' סלוטים' : 'לא בשימוש'}</span>
+          <div class="row actions"><button data-a="assign">שבץ</button><button data-a="rename">שם</button><a class="btn" href="${esc(mediaUrl(m.file_path))}" target="_blank" rel="noopener">צפייה</a><span class="spacer"></span><button class="icon danger" data-a="del" title="מחיקה">🗑</button></div>
+        </div></article>`;
+    }).join('') || h`<div class="empty">${media.length ? 'אין גרפיקות שמתאימות לחיפוש.' : '<b>הבנק ריק</b><br>העלה קבצים בכפתור למעלה, או ישירות לסלוט ברשימת ניגון.'}</div>`;
+    drawBar(list);
+    $$('[data-m]').forEach((el) => {
+      const m = media.find((x) => x.id === el.dataset.m);
+      $('[data-sel]', el).onchange = (e) => { e.target.checked ? selected.add(m.id) : selected.delete(m.id); el.classList.toggle('sel', e.target.checked); drawBar(list); };
+      $('[data-a=assign]', el).onclick = () => assignFromBank([m]);
+      $('[data-a=del]', el).onclick = () => deleteMedia([m], uses);
+      $('[data-a=rename]', el).onclick = async () => {
+        const f = await formDialog('שינוי שם בבנק', [{ name: 'name', label: 'שם', value: m.name, required: true }], 'שמירה', 'השם בסלוטים שכבר משובצים לא משתנה.');
+        if (!f) return;
+        const { error } = await db.from('media').update({ name: f.name }).eq('id', m.id);
+        if (!fail(error, 'שינוי שם')) { m.name = f.name; draw(); }
+      };
+    });
+  }
+
+  const bind = (id, key, ev = 'onchange') => { $(id)[ev] = (e) => { F[key] = e.target.value; draw(); }; };
+  bind('#fq', 'q', 'oninput'); bind('#fkind', 'kind'); bind('#fsize', 'size'); bind('#fuse', 'use'); bind('#ffrom', 'from'); bind('#fto', 'to');
+  $('#fclear').onclick = () => { bankFilter = { q: '', kind: '', size: '', from: '', to: '', use: '' }; route(); };
+  $('#bup').onchange = async (e) => {
+    const n = await uploadToPlaylists(e.target.files, (t) => { $('#bprog').textContent = t; });
+    e.target.value = '';
+    if (n) route();
+  };
+  draw();
+}
+
+async function assignFromBank(items) {
+  if (!items.length) return;
+  const res = await assignDialog(items, 'שיבוץ למסכים');
+  if (!res) return;
+  try {
+    const n = await applyAssign(items, res);
+    toast(`נוספו ${n} קריאייטיבים ב-${res.targets.length} רשימות ניגון. המסכים יתעדכנו תוך כ-2 דקות`, 4000);
+    route();
+  } catch (e) { fail(e, 'שיבוץ'); }
+}
+
+// Delete from the bank, for good: first a list to confirm (graphics in use start unticked when
+// deleting many), then one more confirmation if any of them is playing now.
+async function deleteMedia(items, uses) {
+  if (!items.length) return;
+  const many = items.length > 1;
+  const inner = h`<form method="dialog"><h2 style="margin:0">מחיקה סופית מהבנק</h2>
+    <div class="small muted">הקבצים יימחקו מהאחסון. אין סל מחזור.${many ? ' גרפיקות שמשובצות עכשיו לא מסומנות, סמן אותן אם צריך.' : ''}</div>
+    <div class="dlist">${items.map((m) => {
+      const u = uses[m.id] || [];
+      return h`<label class="drow"><input type="checkbox" data-id="${m.id}" ${!many || !u.length ? 'checked' : ''}>
+        <img src="${esc(thumbOf(m))}" alt=""><span><b>${esc(m.name)}</b><span class="meta"> · הועלה ${ilDate(dayIL(m.created_at))}</span>
+        ${u.length ? h`<span class="tag warn">משובצת ב: ${esc(u.join(' · '))}</span>` : ''}</span></label>`;
+    }).join('')}</div>
+    <div class="row"><button class="primary danger-bg" value="ok" data-go>מחיקה</button><button value="cancel" formnovalidate>ביטול</button></div></form>`;
+  const ids = await openDialog(inner, (d, done) => {
+    const count = () => { const n = $$('[data-id]:checked', d).length; $('[data-go]', d).textContent = 'מחיקה (' + n + ')'; $('[data-go]', d).disabled = !n; };
+    $$('[data-id]', d).forEach((cb) => { cb.onchange = count; });
+    count();
+    $('form', d).onsubmit = (e) => {
+      if (e.submitter && e.submitter.value !== 'ok') return;
+      e.preventDefault();
+      done($$('[data-id]:checked', d).map((cb) => cb.dataset.id));
+    };
+  }, 'wide');
+  if (!ids || !ids.length) return;
+  const chosen = items.filter((m) => ids.includes(m.id));
+  const inUse = chosen.filter((m) => (uses[m.id] || []).length);
+  if (inUse.length) {
+    const where = inUse.flatMap((m) => (uses[m.id] || []).map((u) => '• ' + m.name + ': ' + u)).slice(0, 15).join('\n');
+    if (!(await confirmBox(`${inUse.length} מהגרפיקות משובצות עכשיו:\n${where}\n\nהן יירדו מכל הסלוטים ומהמסכים (תוך כ-2 דקות), והקבצים יימחקו סופית. להמשיך?`))) return;
+  }
+  try {
+    for (let i = 0; i < chosen.length; i += 100) {
+      const part = chosen.slice(i, i + 100);
+      const { error } = await db.from('media').delete().in('id', part.map((m) => m.id));
+      if (error) throw error;
+      const paths = part.flatMap((m) => [m.file_path, m.poster_path].filter(Boolean));
+      const rm = await db.storage.from('media').remove(paths);
+      if (rm.error) console.warn('storage remove', rm.error);
+    }
+    toast(`נמחקו ${chosen.length} גרפיקות`);
+  } catch (e) { fail(e, 'מחיקה'); }
+  route();
+}
+
+// ------------------------------------------------------------------ screen status
+async function statusPage(params) {
+  const [g, s] = await Promise.all([db.from('groups').select('id,name,width,height').order('name'), db.from('screens').select('*').order('name')]);
   if (fail(g.error || s.error, 'טעינה')) return;
-  const groups = Object.fromEntries(g.data.map((x) => [x.id, x.name]));
-  const rows = s.data.map((x) => ({ ...x, st: screenState(x) }))
-    .sort((a, b) => ({ bad: 0, warn: 1, '': 2, ok: 3 }[a.st.cls] - { bad: 0, warn: 1, '': 2, ok: 3 }[b.st.cls]));
+  const groups = Object.fromEntries(g.data.map((x) => [x.id, x]));
+  const gf = params.get('g') || '';
+  const order = { bad: 0, warn: 1, '': 2, ok: 3 };
+  const rows = s.data.filter((x) => !gf || x.group_id === gf).map((x) => ({ ...x, st: screenState(x) }))
+    .sort((a, b) => order[a.st.cls] - order[b.st.cls] || (b.st.off || 0) - (a.st.off || 0));
   const okN = rows.filter((x) => x.st.cls === 'ok').length;
-  app.innerHTML = h`<div class="row"><h1>מצב מסכים</h1><span class="spacer"></span><span>${okN}/${rows.length} מחוברים</span><button id="refresh">רענון</button></div>
-    <div class="tablewrap"><table><tr><th>מסך</th><th>קבוצה</th><th>מצב</th><th>מציג עכשיו</th><th>פרטים</th></tr>
+  app.innerHTML = h`<div class="row"><h1>מצב מסכים</h1><span class="spacer"></span>
+      <select id="gf"><option value="">כל רשימות הניגון</option>${g.data.map((x) => h`<option value="${x.id}" ${x.id === gf ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
+      <span class="chip"><span class="dot ${rows.length ? (okN === rows.length ? 'ok' : 'warn') : ''}"></span>${okN}/${rows.length} מחוברים</span><button id="refresh">רענון</button></div>
+    <p class="small muted">כל מסך מדווח לבד כל דקה. "ללא תקשורת" = המסך לא דיווח. ייתכן שהוא עדיין מנגן מהזיכרון המקומי, אבל אין לנו דרך לדעת.</p>
+    <div class="tablewrap"><table class="status"><thead><tr><th>מסך</th><th>רשימת ניגון</th><th>מצב</th><th>דיווח אחרון</th><th>מציג עכשיו</th><th>סרטון</th><th>גרסה</th><th>שגיאה אחרונה</th></tr></thead><tbody>
     ${rows.map((x) => {
       const ls = x.last_status || {};
-      return h`<tr><td><b>${esc(x.name)}</b></td><td><a href="#/group/${x.group_id}">${esc(groups[x.group_id] || '')}</a></td>
-        <td><span class="dot ${x.st.cls}"></span>${esc(x.st.text)}</td>
-        <td class="small">${ls.showing ? esc((ls.showing.slot || '') + ': ' + ls.showing.creative) : ''}</td>
-        <td class="small muted">${ls.v ? esc(`גרסה ${ls.v} · קבצים ${ls.media ? ls.media.ready + '/' + ls.media.total : '?'} · שגיאות ${ls.errors ?? 0} · טעינות דף ${ls.page_loads ?? '?'} · ${ls.window || ''}`) : ''}
-          ${ls.recent_errors && ls.recent_errors.length ? h`<div class="bad">${esc(ls.recent_errors[ls.recent_errors.length - 1])}</div>` : ''}</td></tr>`;
-    }).join('') || '<tr><td colspan="5" class="muted">אין מסכים.</td></tr>'}</table></div>`;
+      const grp = groups[x.group_id];
+      const lastErr = ls.recent_errors && ls.recent_errors.length ? ls.recent_errors[ls.recent_errors.length - 1] : '';
+      return h`<tr><td data-l="מסך"><b>${esc(x.name)}</b>${x.vnnox_name ? h`<div class="meta">${esc(x.vnnox_name)}</div>` : ''}</td>
+        <td data-l="רשימת ניגון"><a href="#/group/${x.group_id}">${esc(grp ? grp.name : '')}</a></td>
+        <td data-l="מצב"><span class="dot ${x.st.cls}"></span>${esc(x.st.text)}${x.st.off ? h`<div class="meta">${fmtAgo(x.st.off)} ללא תקשורת</div>` : ''}</td>
+        <td data-l="דיווח אחרון" class="small">${x.last_seen ? fmtDateTime(x.last_seen) : '—'}</td>
+        <td data-l="מציג עכשיו" class="small">${ls.showing ? esc((ls.showing.slot || '') + ': ' + ls.showing.creative) : ''}</td>
+        <td data-l="סרטון" class="small">${ls.video_fps != null ? esc(ls.video_fps + ' פריימים לשנייה') : ''}</td>
+        <td data-l="גרסה" class="small muted">${esc(ls.v || '')}${ls.media ? h`<div>קבצים ${ls.media.ready}/${ls.media.total}</div>` : ''}</td>
+        <td data-l="שגיאה אחרונה" class="small">${lastErr ? h`<span class="bad">${esc(lastErr)}</span>` : ''}${ls.errors ? h`<div class="meta">סה"כ ${ls.errors}</div>` : ''}</td></tr>`;
+    }).join('') || '<tr><td colspan="8" class="muted">אין מסכים.</td></tr>'}</tbody></table></div>`;
   $('#refresh').onclick = route;
+  $('#gf').onchange = (e) => { location.hash = '#/status' + (e.target.value ? '?g=' + e.target.value : ''); };
 }
 
 // ------------------------------------------------------------------ router
+let statusTimer = null;
 async function route() {
-  clearInterval(groupTimer);
+  clearInterval(groupTimer); clearInterval(statusTimer);
   if (!db) return setupPage();
   const { data } = await db.auth.getSession();
   if (!data.session) return loginPage();
   nav.hidden = false;
   const hash = location.hash || '#/groups';
-  $$('#nav a').forEach((a) => a.classList.toggle('on', hash.startsWith(a.getAttribute('href'))));
-  const m = /^#\/group\/([\w-]+)/.exec(hash);
+  const [path, query] = hash.split('?');
+  const params = new URLSearchParams(query || '');
+  $$('#nav a').forEach((a) => a.classList.toggle('on', path.startsWith(a.getAttribute('href')) || (a.getAttribute('href') === '#/groups' && path.startsWith('#/group/'))));
+  const m = /^#\/group\/([\w-]+)/.exec(path);
   try {
     if (m) await groupPage(m[1]);
-    else if (hash.startsWith('#/status')) await statusPage();
+    else if (path.startsWith('#/bank')) await bankPage();
+    else if (path.startsWith('#/status')) {
+      await statusPage(params);
+      statusTimer = setInterval(() => { if (!document.querySelector('dialog[open]')) statusPage(params); }, 60000);
+    }
     else await groupsPage();
   } catch (e) { fail(e); }
 }

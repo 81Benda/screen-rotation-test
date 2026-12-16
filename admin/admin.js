@@ -19,6 +19,19 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const h = (strings, ...vals) => strings.reduce((a, s, i) => a + s + (i < vals.length ? vals[i] : ''), '');
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+// Small line icons for buttons (stroke styled in admin.css).
+const svg = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
+const ICON_MARK = '<svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true"><rect x="3" y="7" width="18" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><rect x="11" y="12" width="18" height="13" rx="2.5" fill="currentColor"/></svg>';
+const ICON = {
+  trash: svg('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>'),
+  up: svg('<path d="m6 15 6-6 6 6"/>'),
+  down: svg('<path d="m6 9 6 6 6-6"/>'),
+  gear: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
+  plus: svg('<path d="M12 5v14M5 12h14"/>'),
+  upload: svg('<path d="M12 15V4M7 9l5-5 5 5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>'),
+  copy: svg('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>'),
+  refresh: svg('<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>'),
+};
 
 function toast(msg, ms = 2600) {
   const t = document.getElementById('toast');
@@ -466,7 +479,7 @@ async function bankPicker(group) {
 // ------------------------------------------------------------------ pages
 async function loginPage() {
   nav.hidden = true;
-  app.innerHTML = h`<div class="card login"><div class="logo">▦</div><h1>כניסה לניהול המסכים</h1>
+  app.innerHTML = h`<div class="card login"><div class="logo">${ICON_MARK}</div><h1>כניסה לניהול המסכים</h1>
     <form id="lf"><label class="f">מייל או שם משתמש<input name="email" required autocomplete="username" dir="ltr"></label>
     <label class="f">סיסמה<input name="password" type="password" required autocomplete="current-password"></label>
     <button class="primary">כניסה</button><div id="lerr" class="bad small"></div></form></div>`;
@@ -505,7 +518,7 @@ async function groupsPage() {
   const today = todayIL();
   app.innerHTML = h`<div class="hero"><div><h1>רשימות ניגון</h1>
       <div class="muted small">רשימת ניגון היא כמה מסכים באותו גודל שמציגים את אותו סבב באותו רגע, למשל כל הטוטמים במתחם אחד.</div></div>
-      <span class="spacer"></span><a class="btn" href="#/bank">העלאה לכמה רשימות</a><button class="primary" id="addg">+ רשימת ניגון חדשה</button></div>
+      <span class="spacer"></span><a class="btn" href="#/bank">העלאה לכמה רשימות</a><button class="primary" id="addg">${ICON.plus}רשימת ניגון חדשה</button></div>
     <div class="grid">${g.data.map((grp) => {
       const scr = s.data.filter((x) => x.group_id === grp.id);
       const online = scr.filter((x) => screenState(x).cls === 'ok').length;
@@ -570,9 +583,9 @@ async function groupPage(id) {
         <select data-f="rotation" title="איך הקריאייטיבים מתחלפים"><option value="equal" ${s.rotation === 'equal' ? 'selected' : ''}>מתחלפים לסירוגין</option><option value="weighted" ${s.rotation === 'weighted' ? 'selected' : ''}>לפי משקלים</option></select>
         <label class="switch" title="סלוט פעיל"><input type="checkbox" data-f="enabled" ${s.enabled ? 'checked' : ''}><span></span></label>
         <span class="iconbar">
-          <button class="icon" data-a="up" title="הזז למעלה" ${i === 0 ? 'disabled' : ''}>↑</button>
-          <button class="icon" data-a="down" title="הזז למטה" ${i === slots.length - 1 ? 'disabled' : ''}>↓</button>
-          <button class="icon danger" data-a="delslot" title="מחיקת הסלוט">🗑</button>
+          <button class="icon" data-a="up" title="הזז למעלה" ${i === 0 ? 'disabled' : ''}>${ICON.up}</button>
+          <button class="icon" data-a="down" title="הזז למטה" ${i === slots.length - 1 ? 'disabled' : ''}>${ICON.down}</button>
+          <button class="icon danger" data-a="delslot" title="מחיקת הסלוט">${ICON.trash}</button>
         </span>
       </div>
       <div class="tiles">
@@ -601,7 +614,7 @@ async function groupPage(id) {
         </article>`;
       }).join('')}
         <div class="tile add">
-          <label class="drop"><span class="plus">+</span><span>העלאת תמונה או סרטון</span><span class="meta">נדרש: ${sizeOf(group) ? dims(group.width, group.height) : '?'} · אפשר לגרור לכאן</span>
+          <label class="drop"><span class="plus">${ICON.upload}</span><span>העלאת תמונה או סרטון</span><span class="meta">נדרש: ${sizeOf(group) ? dims(group.width, group.height) : '?'} · אפשר לגרור לכאן</span>
             <input type="file" accept="image/*,video/mp4,video/*" multiple hidden data-a="upload"></label>
           <button data-a="frombank" class="wide">מהבנק</button>
         </div>
@@ -624,7 +637,7 @@ async function groupPage(id) {
           <span class="chip">גודל שונה: ${FIT_SHORT[fitCss(group)]}</span>
         </div></div>
       <span class="spacer"></span>
-      <button id="editg">⚙ הגדרות</button>
+      <button id="editg">${ICON.gear}הגדרות</button>
     </div>
     ${sizeOf(group) ? '' : '<div class="card notice">לרשימה הזו עוד אין גודל מסך. קבע אותו ב"הגדרות", כדי שהתצוגות וההתאמה של הגרפיקות יהיו לפי המסך.</div>'}
     <div class="tabs"><button data-tab="content" class="${tab === 'content' ? 'on' : ''}">תוכן וסבב</button><button data-tab="screens" class="${tab === 'screens' ? 'on' : ''}">מסכים (${screens.length})</button></div>
@@ -635,7 +648,7 @@ async function groupPage(id) {
         <div class="preview" id="preview"></div>
       </div>
       <div id="slots">${slots.map(slotHtml).join('') || '<div class="empty"><b>עוד אין סלוטים</b><br>סלוט = מקום בסבב שנמכר למפרסם. הוסף סלוט ואז העלה אליו תמונות או סרטונים.</div>'}</div>
-      <button class="primary big" id="addslot">+ הוספת סלוט</button>
+      <button class="big" id="addslot">${ICON.plus}הוספת סלוט</button>
     </div>
 
     <div data-pane="screens" ${tab === 'screens' ? '' : 'hidden'}>
@@ -649,10 +662,10 @@ async function groupPage(id) {
           <div class="meta">${esc(st.text)}${st.off ? ' · ' + fmtAgo(st.off) : ''}${s.vnnox_name ? ' · ' + esc(s.vnnox_name) : ''}</div>
           ${ls.showing ? h`<div class="small">מציג: ${esc(ls.showing.creative)}</div>` : ''}
           ${ls.media ? h`<div class="meta">קבצים ${ls.media.ready}/${ls.media.total}${ls.video_fps != null ? ' · סרטון ' + ls.video_fps + ' פריימים לשנייה' : ''}${ls.errors ? ' · שגיאות ' + ls.errors : ''}</div>` : ''}
-          <div class="row" style="margin-top:8px"><button class="primary" data-a="copy">העתק כתובת נגן</button><button data-a="editscreen">עריכה</button><button class="icon danger" data-a="delscreen" title="מחיקה">🗑</button></div>
+          <div class="row" style="margin-top:8px"><button class="primary" data-a="copy">${ICON.copy}העתק כתובת נגן</button><button data-a="editscreen">עריכה</button><button class="icon danger" data-a="delscreen" title="מחיקה">${ICON.trash}</button></div>
         </div>`;
       }).join('')}
-        <button class="card addcard" id="addscreen"><span class="plus">+</span>הוספת מסך</button>
+        <button class="card addcard" id="addscreen"><span class="plus">${ICON.plus}</span>הוספת מסך</button>
       </div>
       <p class="small muted">כל מסך מקבל כתובת נגן. ב-Vnnox מדביקים אותה בווידג'ט Webpage על כל המסך, בעמוד אחד באורך 3600 שניות.</p>
     </div>`;
@@ -922,7 +935,7 @@ async function bankPage() {
   app.innerHTML = h`<div class="hero"><div><h1>בנק גרפיקות</h1>
       <div class="muted small">כל קובץ שעלה למערכת נמצא כאן פעם אחת, גם אם הוא משובץ בכמה סלוטים. משבצים מכאן בלי להעלות שוב.</div></div>
       <span class="spacer"></span>
-      <label class="btn primary">+ העלאה ושיבוץ לכמה רשימות<input type="file" accept="image/*,video/mp4,video/*" multiple hidden id="bup"></label></div>
+      <label class="btn primary">${ICON.upload}העלאה ושיבוץ לכמה רשימות<input type="file" accept="image/*,video/mp4,video/*" multiple hidden id="bup"></label></div>
     <div class="progress small" id="bprog"></div>
     <div class="card toolbar">
       <input type="search" id="fq" placeholder="חיפוש לפי שם, למשל ברוסטר" value="${esc(F.q)}">
@@ -971,7 +984,7 @@ async function bankPage() {
           <div class="meta">${m.kind === 'video' ? 'סרטון' : 'תמונה'} · ${dims(m.width, m.height)} · ${fmtSize(m.size_bytes)}</div>
           <div class="meta">הועלה ${ilDate(dayIL(m.created_at))}</div>
           <span class="tag ${u.length ? 'ok' : ''}" title="${esc(u.join('\n'))}">${u.length ? 'בשימוש ב-' + u.length + ' סלוטים' : 'לא בשימוש'}</span>
-          <div class="row actions"><button data-a="assign">שבץ</button><button data-a="rename">שם</button><a class="btn" href="${esc(mediaUrl(m.file_path))}" target="_blank" rel="noopener">צפייה</a><span class="spacer"></span><button class="icon danger" data-a="del" title="מחיקה">🗑</button></div>
+          <div class="row actions"><button data-a="assign">שבץ</button><button data-a="rename">שם</button><a class="btn" href="${esc(mediaUrl(m.file_path))}" target="_blank" rel="noopener">צפייה</a><span class="spacer"></span><button class="icon danger" data-a="del" title="מחיקה">${ICON.trash}</button></div>
         </div></article>`;
     }).join('') || (media.length
       ? '<div class="empty"><b>לא נמצאו גרפיקות</b><br><button type="button" data-clear>ניקוי הסינון</button></div>'
@@ -1097,7 +1110,7 @@ async function statusPage(params) {
   const okN = rows.filter((x) => x.st.cls === 'ok').length;
   app.innerHTML = h`<div class="row"><h1>מצב מסכים</h1><span class="spacer"></span>
       <select id="gf"><option value="">כל רשימות הניגון</option>${g.data.map((x) => h`<option value="${x.id}" ${x.id === gf ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
-      <span class="chip"><span class="dot ${rows.length ? (okN === rows.length ? 'ok' : 'warn') : ''}"></span>${okN}/${rows.length} מחוברים</span><button id="refresh">רענון</button></div>
+      <span class="chip"><span class="dot ${rows.length ? (okN === rows.length ? 'ok' : 'warn') : ''}"></span>${okN}/${rows.length} מחוברים</span><button id="refresh">${ICON.refresh}רענון</button></div>
     <p class="small muted">כל מסך מדווח לבד כל דקה. "ללא תקשורת" = המסך לא דיווח. ייתכן שהוא עדיין מנגן מהזיכרון המקומי, אבל אין לנו דרך לדעת. "חורים" = הפסקות של יותר משנייה בין קריאייטיבים ב-7 הימים האחרונים, לפי הוכחת השידור. היעד: 0.</p>
     <div class="tablewrap"><table class="status"><thead><tr><th>מסך</th><th>רשימת ניגון</th><th>מצב</th><th>דיווח אחרון</th><th>מציג עכשיו</th><th>סרטון</th><th>גרסה</th><th title="הפסקות של יותר משנייה בין קריאייטיבים, לפי הוכחת השידור">חורים (7 ימים)</th><th>שגיאה אחרונה</th></tr></thead><tbody>
     ${rows.map((x) => {
@@ -1285,7 +1298,7 @@ async function usersPage() {
 
   app.innerHTML = h`<div class="hero"><div><h1>משתמשים</h1>
       <div class="muted small">מנהל לקוח רואה רק את דף "מה מתנגן", ורק את רשימות הניגון שהוקצו לו. הוא לא יכול לשנות כלום.</div></div>
-      <span class="spacer"></span><button class="primary" id="addu">+ מנהל לקוח חדש</button></div>
+      <span class="spacer"></span><button class="primary" id="addu">${ICON.plus}מנהל לקוח חדש</button></div>
     <div class="tablewrap"><table class="status"><thead><tr><th>שם</th><th>כניסה</th><th>תפקיד</th><th>רשימות ניגון</th><th>מצב</th><th></th></tr></thead><tbody>
     ${pq.data.map((u) => h`<tr data-u="${u.user_id}">
       <td data-l="שם"><b>${esc(u.name)}</b></td>
@@ -1295,7 +1308,7 @@ async function usersPage() {
       <td data-l="מצב">${u.blocked ? '<span class="tag bad">חסום</span>' : '<span class="tag ok">פעיל</span>'}</td>
       <td>${u.role === 'admin' ? '' : h`<span class="row">
         <button data-a="edit">עריכה</button><button data-a="pass">איפוס סיסמה</button>
-        <button data-a="block">${u.blocked ? 'ביטול חסימה' : 'חסימה'}</button><button class="icon danger" data-a="del" title="מחיקה">🗑</button></span>`}</td></tr>`).join('')}
+        <button data-a="block">${u.blocked ? 'ביטול חסימה' : 'חסימה'}</button><button class="icon danger" data-a="del" title="מחיקה">${ICON.trash}</button></span>`}</td></tr>`).join('')}
     </tbody></table></div>`;
 
   $('#addu').onclick = async () => { if (await userDialog(null)) { toast('המשתמש נוצר'); route(); } };

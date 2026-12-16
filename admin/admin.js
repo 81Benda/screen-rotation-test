@@ -376,6 +376,7 @@ async function applyAssign(items, res) {
     if (error) throw error;
     n += items.length;
   }
+  if (n) broadcast(res.targets.map((t) => t.group.id));
   return n;
 }
 
@@ -703,7 +704,7 @@ async function groupPage(id) {
   // ---- events
   $('#editg').onclick = async () => {
     const f = await formDialog('הגדרות רשימת ניגון', [...playlistFields(group),
-      { name: 'delete', label: 'למחיקת הרשימה, הסלוטים והמסכים שלה הקלד: מחק (הגרפיקות נשארות בבנק)', placeholder: '' }]);
+      { name: 'delete', label: 'למחיקת הרשימה והסלוטים שלה הקלד: מחק (המסכים נשארים בלי רשימה, הגרפיקות נשארות בבנק)', placeholder: '' }]);
     if (!f) return;
     if (f.delete === 'מחק') {
       const { error } = await db.from('groups').delete().eq('id', group.id);
@@ -711,13 +712,13 @@ async function groupPage(id) {
       return;
     }
     const { error } = await db.from('groups').update(playlistRow(f)).eq('id', group.id);
-    if (!fail(error, 'שמירה')) { toast('נשמר. המסכים יתעדכנו תוך כ-2 דקות'); route(); }
+    if (!fail(error, 'שמירה')) { toast('נשמר. המסכים יתעדכנו תוך כ-2 דקות'); broadcast([group.id]); route(); }
   };
 
   $('#addslot').onclick = async () => {
     const pos = slots.length ? Math.max(...slots.map((s) => s.position)) + 1 : 1;
     const { error } = await db.from('slots').insert({ group_id: group.id, position: pos, label: '' });
-    if (!fail(error, 'הוספת סלוט')) route();
+    if (!fail(error, 'הוספת סלוט')) { broadcast([group.id]); route(); }
   };
 
   const screenForm = async (title, s) => {
@@ -750,7 +751,7 @@ async function groupPage(id) {
       inp.onchange = async () => {
         const v = inp.type === 'checkbox' ? inp.checked : inp.value;
         const { error } = await db.from('slots').update({ [inp.dataset.f]: v }).eq('id', s.id);
-        if (!fail(error, 'שמירה')) { toast('נשמר'); if (inp.dataset.f !== 'label') route(); }
+        if (!fail(error, 'שמירה')) { toast('נשמר'); broadcast([group.id]); if (inp.dataset.f !== 'label') route(); }
       };
     });
     const swap = async (dir) => {
@@ -760,7 +761,7 @@ async function groupPage(id) {
       [order[idx], order[j]] = [order[j], order[idx]];
       const ups = order.map((x, k) => (x.position !== k + 1 ? db.from('slots').update({ position: k + 1 }).eq('id', x.id) : null)).filter(Boolean);
       const res = await Promise.all(ups);
-      if (!fail(res.find((r) => r.error)?.error, 'הזזה')) route();
+      if (!fail(res.find((r) => r.error)?.error, 'הזזה')) { broadcast([group.id]); route(); }
     };
     $('[data-a=up]', el).onclick = () => swap(-1);
     $('[data-a=down]', el).onclick = () => swap(1);
@@ -768,7 +769,7 @@ async function groupPage(id) {
       const list = creatives.filter((c) => c.slot_id === s.id);
       if (!(await confirmBox(`למחוק את הסלוט${list.length ? ' ואת ' + list.length + ' הקריאייטיבים שבו' : ''}? הגרפיקות עצמן נשארות בבנק.`))) return;
       const { error } = await db.from('slots').delete().eq('id', s.id);
-      if (!fail(error, 'מחיקה')) route();
+      if (!fail(error, 'מחיקה')) { broadcast([group.id]); route(); }
     };
     // creatives
     $$('[data-cr]', el).forEach((row) => {
@@ -783,7 +784,7 @@ async function groupPage(id) {
           const sd = inp.dataset.f === 'start_date' ? v : c.start_date, ed = inp.dataset.f === 'end_date' ? v : c.end_date;
           if (sd && ed && ed < sd) { toast('תאריך הסיום לפני תאריך ההתחלה'); inp.value = c[inp.dataset.f] || ''; return; }
           const { error } = await db.from('creatives').update(upd).eq('id', c.id);
-          if (!fail(error, 'שמירה')) { toast('נשמר. המסכים יתעדכנו תוך כ-2 דקות'); route(); }
+          if (!fail(error, 'שמירה')) { toast('נשמר. המסכים יתעדכנו תוך כ-2 דקות'); broadcast([group.id]); route(); }
         };
       });
       const shrink = $('[data-a=shrink]', row);
@@ -807,6 +808,7 @@ async function groupPage(id) {
           if (error) throw error;
           await db.storage.from('media').remove([c.file_path]);
           toast(`הסרטון כווץ מ-${fmtSize(c.size_bytes)} ל-${fmtSize(out.size)}. המסכים יתעדכנו תוך כ-2 דקות`, 5000);
+          broadcast([group.id]);
           route();
         } catch (e) { fail(e, 'כיווץ'); shrink.disabled = false; prog.textContent = ''; }
       };
@@ -1131,6 +1133,181 @@ async function statusPage(params) {
   $('#gf').onchange = (e) => { location.hash = '#/status' + (e.target.value ? '?g=' + e.target.value : ''); };
 }
 
+// ------------------------------------------------------------------ new content vs. offline screens
+// After an admin changes what plays (upload, slot, creative, playlist settings), screens of those
+// playlists that have no connection will not get it until they are back. A popup lists them,
+// with a WhatsApp message to the contact of each screen's group (Edge Function notify-screen).
+// A screen shown in the last 30 minutes is not shown again, so many edits in a row don't nag.
+let bcGroups = new Set(), bcTimer = null;
+const BC_SEEN = 'admin_offline_popup_seen';
+function broadcast(groupIds) {
+  (groupIds || []).filter(Boolean).forEach((g) => bcGroups.add(g));
+  clearTimeout(bcTimer);
+  bcTimer = setTimeout(showOfflinePopup, 1500);
+}
+const waText = (s) => `שלום, עלה תוכן חדש למסך "${s.name}"${s.groupName ? ' (רשימת ניגון ' + s.groupName + ')' : ''}, אבל המסך לא מחובר לרשת מאז ${s.last_seen ? fmtDateTime(s.last_seen) : '—'} ולא קיבל את העדכון. אפשר לבדוק את החיבור שלו?`;
+const waLink = (phone, text) => 'https://wa.me/' + String(phone).replace(/\D/g, '').replace(/^0/, '972') + '?text=' + encodeURIComponent(text);
+
+async function showOfflinePopup() {
+  const ids = [...bcGroups]; bcGroups = new Set();
+  if (!ids.length || document.querySelector('dialog.offline-pop')) return;
+  const [sq, gq] = await Promise.all([
+    db.from('screens').select('id,name,group_id,last_seen,site:sites(name,contact_phone)').in('group_id', ids).order('name'),
+    db.from('groups').select('id,name').in('id', ids),
+  ]);
+  if (sq.error || gq.error) return; // a popup is a hint; the status page has the full picture
+  const seen = JSON.parse(sessionStorage.getItem(BC_SEEN) || '{}'), now = Date.now();
+  const gName = Object.fromEntries(gq.data.map((g) => [g.id, g.name]));
+  const off = sq.data.filter((s) => s.last_seen && screenState(s).cls !== 'ok' && !(seen[s.id] > now - 1800000))
+    .map((s) => ({ ...s, groupName: gName[s.group_id] || '' }));
+  if (!off.length) return;
+  off.forEach((s) => { seen[s.id] = now; });
+  sessionStorage.setItem(BC_SEEN, JSON.stringify(seen));
+  const inner = h`<form method="dialog"><h2 style="margin:0">${off.length === 1 ? 'מסך אחד לא קיבל את העדכון' : off.length + ' מסכים לא קיבלו את העדכון'}</h2>
+    <div class="small muted">המסכים האלה ללא תקשורת. הם ממשיכים לנגן את מה שהיה, ויקבלו את התוכן החדש כשיחזרו לרשת.</div>
+    <div class="dlist">${off.map((s, i) => h`<div class="drow" data-i="${i}"><span style="flex:1"><b>${esc(s.name)}</b>
+      <span class="meta" style="display:block">${esc(s.groupName)}${s.site ? ' · קבוצה ' + esc(s.site.name) : ''} · ללא תקשורת מאז ${fmtDateTime(s.last_seen)}</span>
+      <span class="small" data-msg style="display:block">${s.site && s.site.contact_phone ? 'איש קשר: <bdi dir="ltr">' + esc(s.site.contact_phone) + '</bdi>' : '<span class="warn">אין טלפון לאיש קשר. מגדירים אותו בקבוצה, בדף "מסכים"</span>'}</span></span>
+      ${s.site && s.site.contact_phone ? '<button type="button" class="primary" data-wa>שליחת וואטסאפ</button>' : ''}</div>`).join('')}</div>
+    <div class="row"><button value="close" formnovalidate>סגירה</button></div></form>`;
+  openDialog(inner, (d, done) => {
+    $$('[data-wa]', d).forEach((b) => {
+      b.onclick = async () => {
+        const row = b.closest('[data-i]'), s = off[+row.dataset.i], msg = $('[data-msg]', row);
+        b.disabled = true; b.textContent = 'שולח...';
+        const { data, error } = await db.functions.invoke('notify-screen', { body: { screen_id: s.id } });
+        let j = data;
+        if (error) { try { j = await error.context.json(); } catch (e) { j = { error: error.message }; } }
+        if (j && j.ok) { b.remove(); msg.innerHTML = '<span class="ok">ההודעה נשלחה</span>'; return; }
+        if (j && j.error === 'not_configured') {
+          // Sending from the server is not set up yet: open WhatsApp here with the text ready.
+          b.remove();
+          msg.innerHTML = h`<span class="warn">שליחה מהשרת עוד לא מוגדרת.</span> <a class="btn" target="_blank" rel="noopener" href="${esc(waLink(s.site.contact_phone, waText(s)))}">פתיחה בוואטסאפ</a>`;
+          return;
+        }
+        b.disabled = false; b.textContent = 'נסה שוב';
+        msg.innerHTML = h`<span class="bad">${esc((j && (j.message || j.error)) || 'השליחה נכשלה')}</span>`;
+      };
+    });
+    $('form', d).onsubmit = (e) => { e.preventDefault(); done(null); };
+  }, 'wide offline-pop');
+}
+
+// ------------------------------------------------------------------ all screens and screen groups (admins)
+// Every screen in VNNOX (Edge Function vnnox-sync) and the screens added by hand. A screen group
+// (e.g. a mall) sets the playlist of its screens and holds the contact for messages about them.
+let screensFilter = { site: '', q: '' };
+async function screensPage() {
+  const [sq, tq, gq] = await Promise.all([
+    db.from('screens').select('*').order('name'),
+    db.from('sites').select('*').order('name'),
+    db.from('groups').select('id,name,width,height').order('name'),
+  ]);
+  if (fail(sq.error || tq.error || gq.error, 'טעינה')) return;
+  const screens = sq.data, sites = tq.data, groups = gq.data;
+  const gById = Object.fromEntries(groups.map((g) => [g.id, g])), sById = Object.fromEntries(sites.map((s) => [s.id, s]));
+  const F = screensFilter, selected = new Set();
+  const lastSync = screens.map((s) => s.vnnox_synced_at).filter(Boolean).sort().pop();
+
+  const siteDialog = (t) => formDialog(t ? 'עריכת קבוצה' : 'קבוצת מסכים חדשה', [
+    { name: 'name', label: 'שם (למשל שם הקניון)', value: t ? t.name : '', required: true },
+    { name: 'group_id', label: 'רשימת ניגון לכל המסכים בקבוצה', type: 'select', value: t ? t.group_id || '' : '', options: [['', 'בלי (כל מסך לפי רשימה משלו)'], ...groups.map((g) => [g.id, g.name])] },
+    { name: 'contact_phone', label: 'טלפון לאיש קשר (וואטסאפ)', value: t ? t.contact_phone || '' : '', placeholder: '0501234567' },
+    { name: 'contact_email', label: 'מייל לאיש קשר', type: 'email', value: t ? t.contact_email || '' : '' },
+    ...(t ? [{ name: 'delete', label: 'למחיקת הקבוצה הקלד: מחק (המסכים נשארים, בלי קבוצה)', placeholder: '' }] : []),
+  ], 'שמירה', 'כל המסכים בקבוצה מנגנים את הרשימה שלה. שינוי הרשימה מגיע למסכים תוך כ-2 דקות.');
+
+  const saveSite = async (t) => {
+    const f = await siteDialog(t);
+    if (!f) return;
+    if (t && f.delete === 'מחק') {
+      const { error } = await db.from('sites').delete().eq('id', t.id);
+      if (!fail(error, 'מחיקה')) route();
+      return;
+    }
+    const phone = (f.contact_phone || '').replace(/[\s()-]/g, '');
+    if (phone && !/^\+?[0-9]{8,15}$/.test(phone)) return toast('טלפון לא תקין: ספרות בלבד, אפשר עם + בהתחלה');
+    const row = { name: f.name.trim(), group_id: f.group_id || null, contact_phone: phone || null, contact_email: (f.contact_email || '').trim() || null };
+    const { error } = t ? await db.from('sites').update(row).eq('id', t.id) : await db.from('sites').insert(row);
+    if (!fail(error, 'שמירה')) {
+      toast(t && row.group_id !== t.group_id ? 'נשמר. המסכים יתעדכנו תוך כ-2 דקות' : 'נשמר');
+      if (t && row.group_id && row.group_id !== t.group_id) broadcast([row.group_id]);
+      route();
+    }
+  };
+
+  app.innerHTML = h`<div class="hero"><div><h1>מסכים</h1>
+      <div class="muted small">כל המסכים ב-VNNOX${lastSync ? ' (סונכרן ' + fmtDateTime(lastSync) + ')' : ''}. קבוצה קובעת את רשימת הניגון של המסכים שבה, ואת איש הקשר להודעות עליהם.</div></div>
+      <span class="spacer"></span><button id="sync">סנכרון מ-VNNOX</button><button class="primary" id="addsite">+ קבוצה חדשה</button></div>
+    <div class="progress small" id="syncmsg"></div>
+    <div class="grid">${sites.map((t) => {
+      const scr = screens.filter((s) => s.site_id === t.id), on = scr.filter((s) => screenState(s).cls === 'ok').length, g = gById[t.group_id];
+      return h`<div class="card"><div class="row nowrap"><b class="name">${esc(t.name)}</b><span class="spacer"></span><button class="link" data-site="${t.id}">עריכה</button></div>
+        <div class="chips">${g ? h`<a class="chip link" href="#/group/${g.id}">${esc(g.name)}</a>` : '<span class="chip warn">בלי רשימת ניגון</span>'}
+          <span class="chip"><span class="dot ${scr.length ? (on === scr.length ? 'ok' : 'warn') : ''}"></span>${on}/${scr.length} מחוברים</span></div>
+        <div class="small muted">${t.contact_phone ? h`<bdi dir="ltr">${esc(t.contact_phone)}</bdi>` : '<span class="warn">אין טלפון</span>'}${t.contact_email ? h` · <bdi dir="ltr">${esc(t.contact_email)}</bdi>` : ''}</div></div>`;
+    }).join('') || '<div class="muted small">עוד אין קבוצות.</div>'}</div>
+    <div class="card toolbar">
+      <input type="search" id="sq" placeholder="חיפוש לפי שם או מספר סידורי" value="${esc(F.q)}">
+      <select id="sf"><option value="">כל הקבוצות</option><option value="none" ${F.site === 'none' ? 'selected' : ''}>בלי קבוצה</option>${sites.map((t) => h`<option value="${t.id}" ${F.site === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>
+      <span class="spacer"></span><span class="small muted" id="selinfo"></span>
+      <select id="assign" disabled><option value="">שיוך הנבחרים לקבוצה...</option>${sites.map((t) => h`<option value="${t.id}">${esc(t.name)}</option>`).join('')}<option value="none">הוצאה מהקבוצה</option></select>
+    </div>
+    <div class="tablewrap"><table class="status"><thead><tr><th><input type="checkbox" id="all"></th><th>מסך</th><th>VNNOX</th><th>קבוצה</th><th>רשימת ניגון</th><th>הנגן שלנו</th><th>כתובת נגן</th></tr></thead><tbody id="rows"></tbody></table></div>`;
+
+  const shown = () => screens.filter((s) => (!F.site || (F.site === 'none' ? !s.site_id : s.site_id === F.site))
+    && (!F.q || [s.name, s.vnnox_name, s.vnnox_sn].some((v) => v && String(v).toLowerCase().includes(F.q.toLowerCase()))));
+  const draw = () => {
+    const list = shown();
+    $('#rows').innerHTML = list.map((s) => {
+      const st = screenState(s), g = gById[s.group_id], t = sById[s.site_id];
+      return h`<tr><td><input type="checkbox" data-sel="${s.id}" ${selected.has(s.id) ? 'checked' : ''}></td>
+        <td data-l="מסך"><b>${esc(s.name)}</b></td>
+        <td data-l="VNNOX" class="small">${s.vnnox_player_id ? h`${s.vnnox_online == null ? '' : h`<span class="dot ${s.vnnox_online ? 'ok' : 'bad'}"></span>`}${esc(s.vnnox_name || '')}${s.vnnox_sn ? h`<div class="meta" dir="ltr">${esc(s.vnnox_sn)}</div>` : ''}` : '<span class="muted">נוסף ידנית</span>'}</td>
+        <td data-l="קבוצה">${t ? esc(t.name) : '<span class="muted">—</span>'}</td>
+        <td data-l="רשימת ניגון">${g ? h`<a href="#/group/${g.id}">${esc(g.name)}</a>` : '<span class="warn">בלי</span>'}</td>
+        <td data-l="הנגן שלנו" class="small"><span class="dot ${st.cls}"></span>${esc(st.text)}</td>
+        <td data-l="כתובת נגן"><button class="link" data-copy="${s.id}">העתקה</button></td></tr>`;
+    }).join('') || '<tr><td colspan="7" class="muted">אין מסכים. לחץ "סנכרון מ-VNNOX".</td></tr>';
+    $('#selinfo').textContent = selected.size ? selected.size + ' נבחרו' : '';
+    $('#assign').disabled = !selected.size;
+    $$('[data-sel]').forEach((cb) => { cb.onchange = () => { cb.checked ? selected.add(cb.dataset.sel) : selected.delete(cb.dataset.sel); draw(); }; });
+    $$('[data-copy]').forEach((b) => {
+      b.onclick = async () => {
+        const s = screens.find((x) => x.id === b.dataset.copy);
+        try { await navigator.clipboard.writeText(playerUrl(s.player_key)); toast('הכתובת הועתקה. הדבק אותה בווידג\'ט Webpage ב-Vnnox'); } catch (e) { window.prompt('כתובת הנגן:', playerUrl(s.player_key)); }
+      };
+    });
+  };
+  draw();
+
+  $('#sq').oninput = (e) => { F.q = e.target.value; draw(); };
+  $('#sf').onchange = (e) => { F.site = e.target.value; selected.clear(); draw(); };
+  $('#all').onchange = (e) => { shown().forEach((s) => (e.target.checked ? selected.add(s.id) : selected.delete(s.id))); draw(); };
+  $('#addsite').onclick = () => saveSite(null);
+  $$('[data-site]').forEach((b) => { b.onclick = () => saveSite(sById[b.dataset.site]); });
+  $('#assign').onchange = async (e) => {
+    const v = e.target.value;
+    if (!v) return;
+    const ids = [...selected], t = sById[v];
+    const { error } = await db.from('screens').update({ site_id: v === 'none' ? null : v }).in('id', ids);
+    if (fail(error, 'שיוך')) { e.target.value = ''; return; }
+    toast(v === 'none' ? `${ids.length} מסכים הוצאו מהקבוצה` : `${ids.length} מסכים שויכו ל${t.name}${t.group_id ? '. המסכים יתעדכנו תוך כ-2 דקות' : ''}`, 4000);
+    if (t && t.group_id) broadcast([t.group_id]);
+    route();
+  };
+  $('#sync').onclick = async () => {
+    const b = $('#sync'), m = $('#syncmsg');
+    b.disabled = true; m.textContent = 'מסנכרן מ-VNNOX...';
+    const { data, error } = await db.functions.invoke('vnnox-sync', { body: {} });
+    let j = data;
+    if (error) { try { j = await error.context.json(); } catch (x) { j = { error: error.message }; } }
+    b.disabled = false;
+    if (j && !j.error) { toast(`סונכרנו ${j.total} מסכים: ${j.added} חדשים, ${j.updated} עודכנו`, 5000); route(); return; }
+    m.innerHTML = h`<span class="bad">${esc((j && (j.message || j.error)) || 'הסנכרון נכשל')}</span>`;
+  };
+}
+
 // ------------------------------------------------------------------ alerts (admins)
 // Settings for the WhatsApp alert and the daily email, and the outages the server found.
 // The server checks every 5 minutes (check_outages in db/schema.sql). Sending is not wired yet.
@@ -1366,6 +1543,7 @@ async function route() {
     else if (path.startsWith('#/bank')) await bankPage();
     else if (path.startsWith('#/users')) await usersPage();
     else if (path.startsWith('#/alerts')) await alertsPage();
+    else if (path.startsWith('#/screens')) await screensPage();
     else if (path.startsWith('#/status')) {
       await statusPage(params);
       statusTimer = setInterval(() => { if (!document.querySelector('dialog[open]')) statusPage(params); }, 60000);

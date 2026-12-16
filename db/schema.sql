@@ -631,3 +631,84 @@ end $$;
 revoke all on function public.check_outages() from public, anon, authenticated;
 
 select cron.schedule('check-outages', '*/5 * * * *', 'select public.check_outages()');
+
+-- v6: all screens from VNNOX, screen groups ("קבוצות מסכים", e.g. a mall) that set the
+-- playlist of their screens and hold a contact for messages, and a WhatsApp log.
+
+-- A screen group: its screens play its playlist, and its contact gets the messages about them.
+create table if not exists public.sites (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  group_id uuid references public.groups(id) on delete set null,  -- the playlist of its screens
+  contact_email text check (contact_email is null or contact_email ~ '^[^@\s]+@[^@\s]+\.[^@\s]+$'),
+  contact_phone text check (contact_phone is null or contact_phone ~ '^\+?[0-9]{8,15}$'),
+  notes text,
+  created_at timestamptz not null default now()
+);
+
+-- Every screen in VNNOX is listed, also before it has a playlist (group_id null: the player
+-- shows nothing). Deleting a playlist no longer deletes its screens: they stay, without one.
+alter table public.screens alter column group_id drop not null;
+alter table public.screens drop constraint if exists screens_group_id_fkey;
+alter table public.screens add constraint screens_group_id_fkey
+  foreign key (group_id) references public.groups(id) on delete set null;
+alter table public.screens add column if not exists site_id uuid references public.sites(id) on delete set null;
+alter table public.screens add column if not exists vnnox_player_id text unique;
+alter table public.screens add column if not exists vnnox_sn text;
+alter table public.screens add column if not exists vnnox_online boolean;
+alter table public.screens add column if not exists vnnox_synced_at timestamptz;
+create index if not exists screens_site_idx on public.screens(site_id);
+
+-- A group's playlist is its screens' playlist: setting it, or moving a screen into a group,
+-- sets the screens' group_id. A group with no playlist leaves its screens' playlist as is.
+create or replace function public.sites_set_playlist()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  if new.group_id is not null and new.group_id is distinct from old.group_id then
+    update public.screens set group_id = new.group_id where site_id = new.id;
+  end if;
+  return new;
+end $$;
+drop trigger if exists sites_set_playlist on public.sites;
+create trigger sites_set_playlist after update of group_id on public.sites
+for each row execute function public.sites_set_playlist();
+
+create or replace function public.screens_follow_site()
+returns trigger language plpgsql set search_path = public as $$
+declare g uuid;
+begin
+  if new.site_id is not null and (tg_op = 'INSERT' or new.site_id is distinct from old.site_id) then
+    select group_id into g from public.sites where id = new.site_id;
+    if g is not null then new.group_id := g; end if;
+  end if;
+  return new;
+end $$;
+drop trigger if exists screens_follow_site on public.screens;
+create trigger screens_follow_site before insert or update of site_id on public.screens
+for each row execute function public.screens_follow_site();
+
+-- WhatsApp messages sent from the admin pages (Edge Function notify-screen), for the record.
+create table if not exists public.whatsapp_log (
+  id bigserial primary key,
+  screen_id uuid references public.screens(id) on delete set null,
+  phone text not null,
+  reason text not null default 'offline_after_update',
+  sent_by uuid,
+  sent_at timestamptz not null default now(),
+  ok boolean not null,
+  error text
+);
+create index if not exists whatsapp_log_screen_idx on public.whatsapp_log(screen_id, sent_at);
+
+alter table public.sites enable row level security;
+alter table public.whatsapp_log enable row level security;
+do $$
+declare t text;
+begin
+  foreach t in array array['sites', 'whatsapp_log'] loop
+    execute format('drop policy if exists admin_all on public.%I', t);
+    execute format('create policy admin_all on public.%I for all to authenticated using (public.is_admin()) with check (public.is_admin())', t);
+  end loop;
+end $$;
+-- Only the Edge Function (service role) writes the log.
+revoke insert, update, delete on public.whatsapp_log from anon, authenticated;

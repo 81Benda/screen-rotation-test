@@ -53,6 +53,16 @@
 
 בממשק נוסף דף "התראות": כמה שעות בלי דיווח עד שמסך נחשב "ללא תקשורת", מספרי וואטסאפ, טקסט ההודעה, כתובת ושעה למייל היומי. השרת בודק כל 5 דקות ורושם נפילות. השליחה עצמה (וואטסאפ ומייל) עוד לא מחוברת.
 
+### עדכון לגרסה 6 (כל המסכים מ-VNNOX, קבוצות מסכים, וואטסאפ למסך שלא קיבל תוכן)
+
+1. מריצים שוב את כל `db/schema.sql` ב-SQL Editor.
+2. מעלים שתי Edge Functions: `supabase/functions/vnnox-sync` ו-`supabase/functions/notify-screen`.
+3. ב-**Edge Functions** > **Secrets** מוסיפים:
+   - ל-VNNOX (מבקשים מ-NovaStar גישה ל-VNNOX OpenAPI): `VNNOX_APP_KEY`, `VNNOX_APP_SECRET`, `VNNOX_BASE_URL` (לפי האזור של החשבון, למשל `https://openapi-us.vnnox.com`).
+   - לוואטסאפ (WhatsApp Cloud API של Meta): `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_TEMPLATE` (שם תבנית מאושרת עם 3 משתנים: שם המסך, רשימת הניגון, דיווח אחרון), ואם צריך `WHATSAPP_TEMPLATE_LANG` (ברירת מחדל `he`).
+
+בלי מפתחות VNNOX, "סנכרון מ-VNNOX" מציג שחסרים מפתחות. בלי מפתחות וואטסאפ, הכפתור בפופאפ פותח וואטסאפ אצלך עם הטקסט מוכן.
+
 ## 3. הגדרה ב-Vnnox (פעם אחת לכל מסך)
 
 1. יוצרים תוכנית עם **עמוד אחד** ובו ווידג'ט **Webpage** על כל שטח המסך.

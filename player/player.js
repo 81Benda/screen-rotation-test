@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.2';
+  var VERSION = 'p1.3';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -41,7 +41,7 @@
 
   // ---------------------------------------------------------------- small helpers
   function lsGet(k) { try { return localStorage.getItem(LS + k); } catch (e) { return null; } }
-  function lsSet(k, v) { try { localStorage.setItem(LS + k, v); } catch (e) { log('storage full: ' + k, true); } }
+  function lsSet(k, v) { try { localStorage.setItem(LS + k, v); return true; } catch (e) { log('storage full: ' + k, true); return false; } }
   function lsJson(k) { try { return JSON.parse(lsGet(k)); } catch (e) { return null; } }
   function z(n) { return (n < 10 ? '0' : '') + n; }
   function hhmmss(ms) { var d = new Date(ms); return z(d.getHours()) + ':' + z(d.getMinutes()) + ':' + z(d.getSeconds()); }
@@ -100,6 +100,7 @@
 
   // ---------------------------------------------------------------- schedule
   var sched = null, schedJson = '', schedVer = 0, schedOkAt = parseInt(lsGet('sched_at'), 10) || 0, schedError = '';
+  var schedVersion = lsGet('sched_version') || ''; // the server's hash of the schedule we have
 
   function demoSchedule() {
     var dur = Math.max(3, parseInt(param('dur', '10'), 10) || 10);
@@ -173,20 +174,30 @@
 
   function fetchSchedule() {
     if (DEMO) return;
-    rpc('player_schedule', { p_key: KEY }, function (err, data, sentAt, gotAt) {
+    // Send the version we have only if we really have that schedule; then an unchanged schedule
+    // comes back as a few bytes (the clock is still corrected from server_time).
+    var body = { p_key: KEY };
+    if (sched && schedVersion) body.p_version = schedVersion;
+    rpc('player_schedule', body, function (err, data, sentAt, gotAt) {
       if (err) { schedError = err; return; }
       learnClock(data.server_time, sentAt, gotAt);
       if (data.error) { schedError = data.error; log('server: ' + data.error, true); return; }
       schedError = '';
       schedOkAt = new Date().getTime();
       lsSet('sched_at', String(schedOkAt));
-      delete data.server_time;
-      var json = JSON.stringify(data);
+      if (data.unchanged) { syncMedia(true); return; }
+      var ver = data.version || '';
+      delete data.server_time; delete data.version;
+      var json = JSON.stringify(data), kept = true;
       if (json !== schedJson) {
-        lsSet('schedule', json);
+        kept = lsSet('schedule', json);
         setSchedule(data, json);
         log('new schedule: ' + data.slots.length + ' slots');
       }
+      // The saved version must always match the saved schedule: if the schedule could not be
+      // saved, forget the version, so the next page load asks for the full schedule again.
+      schedVersion = ver;
+      lsSet('sched_version', kept ? ver : '');
       syncMedia(true);
     });
   }

@@ -107,7 +107,12 @@ end $$;
 
 -- The full schedule for one screen. The player calls this every minute and keeps a copy
 -- for offline use. Creatives that ended before yesterday are left out.
-create or replace function public.player_schedule(p_key text)
+-- "version" is a hash of the schedule. A player that sends the version it has gets back only
+-- {"unchanged": true, "version", "server_time"} when nothing changed (saves traffic; the clock
+-- is still corrected). The hash covers the content itself, so a creative that ends with the
+-- day also changes it. Players that send no version get the full schedule every time.
+drop function if exists public.player_schedule(text);  -- before the version: one function, not two
+create or replace function public.player_schedule(p_key text, p_version text default null)
 returns jsonb
 language plpgsql
 security definer
@@ -117,6 +122,7 @@ declare
   s public.screens;
   g public.groups;
   result jsonb;
+  ver text;
 begin
   select * into s from public.screens where player_key = p_key;
   if not found then
@@ -126,7 +132,6 @@ begin
   select * into g from public.groups where id = s.group_id;
 
   select jsonb_build_object(
-    'server_time', floor(extract(epoch from clock_timestamp()) * 1000),
     'screen', jsonb_build_object('id', s.id, 'name', s.name, 'width', s.width, 'height', s.height),
     'group', jsonb_build_object('id', g.id, 'name', g.name, 'slot_seconds', g.slot_seconds, 'fit', g.fit),
     'slots', coalesce((
@@ -158,7 +163,13 @@ begin
       where sl.group_id = g.id and sl.enabled
     ), '[]'::jsonb)
   ) into result;
-  return result;
+  ver := md5(result::text);
+  if p_version is not null and p_version = ver then
+    return jsonb_build_object('unchanged', true, 'version', ver,
+      'server_time', floor(extract(epoch from clock_timestamp()) * 1000));
+  end if;
+  return result || jsonb_build_object('version', ver,
+    'server_time', floor(extract(epoch from clock_timestamp()) * 1000));
 end $$;
 
 -- Heartbeat: the player reports what it is doing and sends the plays it logged.
@@ -208,9 +219,9 @@ begin
     'server_time', floor(extract(epoch from clock_timestamp()) * 1000));
 end $$;
 
-revoke all on function public.player_schedule(text) from public;
+revoke all on function public.player_schedule(text, text) from public;
 revoke all on function public.player_heartbeat(text, jsonb, jsonb) from public;
-grant execute on function public.player_schedule(text) to anon, authenticated;
+grant execute on function public.player_schedule(text, text) to anon, authenticated;
 grant execute on function public.player_heartbeat(text, jsonb, jsonb) to anon, authenticated;
 
 -- ---------- media storage ----------

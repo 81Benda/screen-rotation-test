@@ -107,7 +107,12 @@ end $$;
 
 -- The full schedule for one screen. The player calls this every minute and keeps a copy
 -- for offline use. Creatives that ended before yesterday are left out.
-create or replace function public.player_schedule(p_key text)
+-- "version" is a hash of the schedule. A player that sends the version it has gets back only
+-- {"unchanged": true, "version", "server_time"} when nothing changed (saves traffic; the clock
+-- is still corrected). The hash covers the content itself, so a creative that ends with the
+-- day also changes it. Players that send no version get the full schedule every time.
+drop function if exists public.player_schedule(text);  -- before the version: one function, not two
+create or replace function public.player_schedule(p_key text, p_version text default null)
 returns jsonb
 language plpgsql
 security definer
@@ -117,6 +122,7 @@ declare
   s public.screens;
   g public.groups;
   result jsonb;
+  ver text;
 begin
   select * into s from public.screens where player_key = p_key;
   if not found then
@@ -126,7 +132,6 @@ begin
   select * into g from public.groups where id = s.group_id;
 
   select jsonb_build_object(
-    'server_time', floor(extract(epoch from clock_timestamp()) * 1000),
     'screen', jsonb_build_object('id', s.id, 'name', s.name, 'width', s.width, 'height', s.height),
     'group', jsonb_build_object('id', g.id, 'name', g.name, 'slot_seconds', g.slot_seconds, 'fit', g.fit),
     'slots', coalesce((
@@ -158,7 +163,13 @@ begin
       where sl.group_id = g.id and sl.enabled
     ), '[]'::jsonb)
   ) into result;
-  return result;
+  ver := md5(result::text);
+  if p_version is not null and p_version = ver then
+    return jsonb_build_object('unchanged', true, 'version', ver,
+      'server_time', floor(extract(epoch from clock_timestamp()) * 1000));
+  end if;
+  return result || jsonb_build_object('version', ver,
+    'server_time', floor(extract(epoch from clock_timestamp()) * 1000));
 end $$;
 
 -- Heartbeat: the player reports what it is doing and sends the plays it logged.
@@ -208,9 +219,9 @@ begin
     'server_time', floor(extract(epoch from clock_timestamp()) * 1000));
 end $$;
 
-revoke all on function public.player_schedule(text) from public;
+revoke all on function public.player_schedule(text, text) from public;
 revoke all on function public.player_heartbeat(text, jsonb, jsonb) from public;
-grant execute on function public.player_schedule(text) to anon, authenticated;
+grant execute on function public.player_schedule(text, text) to anon, authenticated;
 grant execute on function public.player_heartbeat(text, jsonb, jsonb) to anon, authenticated;
 
 -- ---------- media storage ----------
@@ -519,3 +530,104 @@ grant execute on function public.screen_gaps(int, numeric) to authenticated;
 -- (Supabase > Database > Extensions). Scheduling again under the same name replaces the job.
 create extension if not exists pg_cron with schema pg_catalog;
 select cron.schedule('prune-plays', '17 1 * * *', 'select public.prune_plays()');
+
+-- v5 (PRD v0.6 §4.1.4, issue #22): alert settings and outage detection. Sending (WhatsApp,
+-- daily email) is separate (issues #23, #24); it reads these tables.
+
+-- One row of settings, edited by admins in the admin pages ("התראות").
+create table if not exists public.alert_settings (
+  id int primary key default 1 check (id = 1),
+  offline_hours numeric not null default 3 check (offline_hours > 0 and offline_hours <= 720),
+  whatsapp_numbers text[] not null default '{}',
+  whatsapp_text text not null default 'המסך {screen} ברשימת הניגון {playlist} לא מדווח מאז {last_seen}',
+  email text check (email is null or email ~ '^[^@\s]+@[^@\s]+\.[^@\s]+$'),
+  email_time time not null default '08:00',  -- Israel time
+  updated_at timestamptz not null default now()
+);
+insert into public.alert_settings (id) values (1) on conflict (id) do nothing;
+
+-- An outage = one stretch in which a screen did not report for offline_hours or more.
+-- One row per stretch, so an alert is sent once and not again for the same outage.
+create table if not exists public.screen_outages (
+  id bigserial primary key,
+  screen_id uuid not null references public.screens(id) on delete cascade,
+  since timestamptz not null,          -- the screen's last report before it went quiet
+  opened_at timestamptz not null default now(),
+  whatsapp_sent_at timestamptz,        -- set by the WhatsApp sender (#23)
+  closed_at timestamptz                -- set when the screen reports again; no message then
+);
+create unique index if not exists screen_outages_open_idx on public.screen_outages(screen_id) where closed_at is null;
+create index if not exists screen_outages_opened_idx on public.screen_outages(opened_at);
+
+alter table public.alert_settings enable row level security;
+alter table public.screen_outages enable row level security;
+do $$
+declare t text;
+begin
+  foreach t in array array['alert_settings', 'screen_outages'] loop
+    execute format('drop policy if exists admin_read on public.%I', t);
+    execute format('create policy admin_read on public.%I for select to authenticated using (public.is_admin())', t);
+  end loop;
+end $$;
+-- Nobody writes these tables directly: settings go through save_alert_settings (admins only,
+-- with a clear permission error for anyone else), outages through check_outages (the server).
+revoke insert, update, delete on public.alert_settings, public.screen_outages from anon, authenticated;
+
+create or replace function public.save_alert_settings(
+  p_offline_hours numeric, p_whatsapp_numbers text[], p_whatsapp_text text, p_email text, p_email_time time)
+returns public.alert_settings
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare r public.alert_settings;
+begin
+  if not public.is_admin() then
+    raise exception 'permission denied: only a system admin can change alert settings' using errcode = '42501';
+  end if;
+  if exists (select 1 from unnest(coalesce(p_whatsapp_numbers, '{}')) n where n !~ '^\+?[0-9]{8,15}$') then
+    raise exception 'phone numbers: digits only, 8 to 15, optionally starting with +' using errcode = '22023';
+  end if;
+  update public.alert_settings set
+    offline_hours = p_offline_hours,
+    whatsapp_numbers = coalesce(p_whatsapp_numbers, '{}'),
+    whatsapp_text = coalesce(nullif(trim(p_whatsapp_text), ''), whatsapp_text),
+    email = nullif(trim(p_email), ''),
+    email_time = coalesce(p_email_time, '08:00'),
+    updated_at = now()
+  where id = 1
+  returning * into r;
+  return r;
+end $$;
+revoke all on function public.save_alert_settings(numeric, text[], text, text, time) from public, anon;
+grant execute on function public.save_alert_settings(numeric, text[], text, text, time) to authenticated;
+
+-- Every 5 minutes: close the outages of screens that reported again, and open one for each
+-- screen that has not reported for offline_hours. Screens run 24/7, so night counts too.
+-- A screen that never reported (no last_seen) is not an outage.
+create or replace function public.check_outages()
+returns int
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  hrs numeric;
+  n int;
+begin
+  select offline_hours into hrs from public.alert_settings where id = 1;
+  update public.screen_outages o set closed_at = now()
+  from public.screens s
+  where o.screen_id = s.id and o.closed_at is null and s.last_seen > o.since;
+  insert into public.screen_outages (screen_id, since)
+  select s.id, s.last_seen from public.screens s
+  where s.last_seen is not null
+    and s.last_seen < now() - make_interval(secs => (coalesce(hrs, 3) * 3600)::double precision)
+    and not exists (select 1 from public.screen_outages o where o.screen_id = s.id and o.closed_at is null)
+  on conflict do nothing;
+  get diagnostics n = row_count;
+  return n;
+end $$;
+revoke all on function public.check_outages() from public, anon, authenticated;
+
+select cron.schedule('check-outages', '*/5 * * * *', 'select public.check_outages()');

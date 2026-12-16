@@ -1118,6 +1118,68 @@ async function statusPage(params) {
   $('#gf').onchange = (e) => { location.hash = '#/status' + (e.target.value ? '?g=' + e.target.value : ''); };
 }
 
+// ------------------------------------------------------------------ alerts (admins)
+// Settings for the WhatsApp alert and the daily email, and the outages the server found.
+// The server checks every 5 minutes (check_outages in db/schema.sql). Sending is not wired yet.
+async function alertsPage() {
+  const since = new Date(Date.now() - 30 * 86400000).toISOString();
+  const [aq, oq, sq, gq] = await Promise.all([
+    db.from('alert_settings').select('*').eq('id', 1).maybeSingle(),
+    db.from('screen_outages').select('*').or('closed_at.is.null,opened_at.gte.' + since).order('opened_at', { ascending: false }).limit(200),
+    db.from('screens').select('id,name,group_id'),
+    db.from('groups').select('id,name'),
+  ]);
+  if (fail(aq.error || oq.error || sq.error || gq.error, 'טעינה')) return;
+  const a = aq.data || { offline_hours: 3, whatsapp_numbers: [], whatsapp_text: '', email: '', email_time: '08:00' };
+  const scr = Object.fromEntries(sq.data.map((s) => [s.id, s]));
+  const gName = Object.fromEntries(gq.data.map((g) => [g.id, g.name]));
+  const open = oq.data.filter((o) => !o.closed_at), closed = oq.data.filter((o) => o.closed_at);
+  const row = (o) => {
+    const s = scr[o.screen_id] || {};
+    const end = o.closed_at ? new Date(o.closed_at).getTime() : Date.now();
+    return h`<tr><td data-l="מסך"><b>${esc(s.name || '?')}</b></td>
+      <td data-l="רשימת ניגון">${esc(gName[s.group_id] || '')}</td>
+      <td data-l="דיווח אחרון" class="small">${fmtDateTime(o.since)}</td>
+      <td data-l="משך" class="small">${fmtAgo(end - new Date(o.since).getTime())}${o.closed_at ? '' : ' (עדיין)'}</td>
+      <td data-l="חזר" class="small">${o.closed_at ? fmtDateTime(o.closed_at) : '<span class="bad">עדיין ללא תקשורת</span>'}</td>
+      <td data-l="וואטסאפ" class="small">${o.whatsapp_sent_at ? 'נשלח ' + fmtDateTime(o.whatsapp_sent_at) : '<span class="muted">לא נשלח</span>'}</td></tr>`;
+  };
+  const table = (rows, empty) => h`<div class="tablewrap"><table class="status"><thead><tr><th>מסך</th><th>רשימת ניגון</th><th>דיווח אחרון</th><th>משך</th><th>חזר</th><th>וואטסאפ</th></tr></thead>
+    <tbody>${rows.map(row).join('') || h`<tr><td colspan="6" class="muted">${empty}</td></tr>`}</tbody></table></div>`;
+
+  app.innerHTML = h`<div class="hero"><div><h1>התראות</h1>
+      <div class="muted small">השרת בודק כל 5 דקות. מסך שלא דיווח יותר מהזמן שנקבע נרשם כנפילה, פעם אחת לכל נפילה. המסכים דולקים 24/7, אז גם לילה נספר. כשמסך חוזר לפעול לא נשלחת הודעה.</div></div></div>
+    <div class="warn-text small">שליחת הוואטסאפ והמייל עוד לא מחוברת. ההגדרות נשמרות, והנפילות נרשמות למטה.</div>
+    <form class="card" id="af">
+      <div class="fields two">
+        <label class="f">התראה אחרי (שעות בלי דיווח)<input name="offline_hours" type="number" min="0.5" max="720" step="0.5" required value="${esc(a.offline_hours)}"></label>
+        <label class="f">שעת המייל היומי (שעון ישראל)<input name="email_time" type="time" required value="${esc(String(a.email_time || '08:00').slice(0, 5))}"></label>
+        <label class="f">מספרי וואטסאפ (אחד בכל שורה, למשל ‎+972501234567)<textarea name="numbers" rows="3" dir="ltr">${esc((a.whatsapp_numbers || []).join('\n'))}</textarea></label>
+        <label class="f">כתובת למייל היומי<input name="email" type="email" dir="ltr" value="${esc(a.email || '')}"></label>
+      </div>
+      <label class="f">טקסט ההודעה<textarea name="text" rows="2">${esc(a.whatsapp_text || '')}</textarea></label>
+      <div class="small muted">אפשר לשלב: <bdi dir="ltr">{screen}</bdi> שם המסך, <bdi dir="ltr">{playlist}</bdi> רשימת הניגון, <bdi dir="ltr">{last_seen}</bdi> מתי דיווח לאחרונה.</div>
+      <div class="small bad" data-err></div>
+      <div class="row"><button class="primary">שמירה</button></div>
+    </form>
+    <h2>ללא תקשורת עכשיו (${open.length})</h2>${table(open, 'כל המסכים מדווחים.')}
+    <h2>נפילות ב-30 הימים האחרונים</h2>${table(closed, 'אין נפילות.')}`;
+
+  $('#af').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target), err = (t) => { $('[data-err]').textContent = t; };
+    const numbers = String(f.get('numbers') || '').split(/[\s,]+/).map((n) => n.replace(/[-()]/g, '')).filter(Boolean);
+    const bad = numbers.filter((n) => !/^\+?[0-9]{8,15}$/.test(n));
+    if (bad.length) return err('מספר לא תקין: ' + bad.join(', ') + '. ספרות בלבד, אפשר עם + בהתחלה.');
+    err('');
+    const { error } = await db.rpc('save_alert_settings', {
+      p_offline_hours: +f.get('offline_hours'), p_whatsapp_numbers: numbers, p_whatsapp_text: f.get('text'),
+      p_email: f.get('email'), p_email_time: f.get('email_time'),
+    });
+    if (!fail(error, 'שמירה')) toast('ההגדרות נשמרו');
+  };
+}
+
 // ------------------------------------------------------------------ "מה מתנגן" (admins and sales managers)
 // Every slot of the playlist's loop, in order: the creative it shows in this round, big, and
 // the others in its rotation below. Follows the clock like the screens do.
@@ -1290,6 +1352,7 @@ async function route() {
     else if (m) await groupPage(m[1]);
     else if (path.startsWith('#/bank')) await bankPage();
     else if (path.startsWith('#/users')) await usersPage();
+    else if (path.startsWith('#/alerts')) await alertsPage();
     else if (path.startsWith('#/status')) {
       await statusPage(params);
       statusTimer = setInterval(() => { if (!document.querySelector('dialog[open]')) statusPage(params); }, 60000);

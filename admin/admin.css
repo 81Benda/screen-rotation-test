@@ -203,3 +203,7 @@ button.danger-bg:hover{background:#b91c1c}
 .distort-preview{display:flex;align-items:center;gap:6px;margin-top:4px}
 .drow .offline{display:block;margin-top:2px}
 .warn-text{color:#b45309;background:#fef3c7;border-radius:8px;padding:6px 10px}
+/* alert settings */
+textarea{font:inherit;border:1px solid var(--line);border-radius:10px;padding:7px 10px;background:#fff;max-width:100%;color:var(--text);resize:vertical}
+textarea:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
+label.f textarea{width:100%;box-sizing:border-box}

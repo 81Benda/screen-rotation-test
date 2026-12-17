@@ -156,6 +156,10 @@ a.chip.link:hover{background:#e3e6eb}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:14px}
 .tile{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#fff;display:flex;flex-direction:column;transition:border-color .15s,box-shadow .2s}
 .tile:hover{border-color:var(--line-2)}
+.tile{position:relative}
+.tile .trash{position:absolute;top:6px;inset-inline-end:6px;z-index:2;width:30px;min-width:30px;height:30px;padding:0;border:0;border-radius:7px;background:rgba(10,12,15,.6);color:#fff;backdrop-filter:blur(4px);cursor:pointer;transition:background .15s}
+.tile .trash svg{width:16px;height:16px}
+.tile .trash:hover,.tile .trash:focus-visible{background:#d92d20;color:#fff}
 .tile.off .pic .frame{opacity:.4;filter:grayscale(.6)}
 .tile.off .name,.tile.off .meta{opacity:.55}
 .tile .pic{position:relative;display:flex;align-items:center;justify-content:center;height:156px;background:#181b21 radial-gradient(ellipse at 50% 0%,#262a33,#15181d 70%)}

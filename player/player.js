@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.7';
+  var VERSION = 'p1.8';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -459,6 +459,7 @@
   }
 
   function stopVideo() {
+    closeVStat();
     pendingVid = false;
     try { vid.pause(); } catch (e) {}
     if (vid.getAttribute('src')) {
@@ -497,6 +498,7 @@
     waitingChoice = false;
     var token = ++playToken;
     var item = { key: p.key, slot: p.slot.id, slotLabel: p.slot.label, creative: c.id, name: c.name, kind: c.kind, url: c.url, start: p.start, end: p.end };
+    closeVStat();
     var prev = curItem;
     curItem = item;
     kicked = false; lastVT = -1; frozenTicks = 0;
@@ -557,12 +559,12 @@
         releaseVideo();
         setTimeout(function () {
           if (token !== playToken) return;
-          freshVideo();
           start();
         }, SWITCH_GAP_MS);
       }, FADE_MS + 50);
     } else start();
     function start() {
+      pendingSince = new Date().getTime(); // the stuck-video watchdog counts from the real load
       vid.addEventListener('loadedmetadata', seekAndPlay, false);
       vid.src = objUrl;
       try { vid.load(); } catch (e) {}
@@ -574,6 +576,7 @@
     if (vid.currentTime > 0.05 && !vid.paused && !vid.seeking && vid.readyState >= 2) {
       pendingVid = false; consecStuck = 0;
       setVisible(-1, true);
+      openVStat();
       if (!playItem || playItem.key !== curItem.key) startPlay(curItem);
       var ms = new Date().getTime() - pendingSince;
       if (ms > 1500) log('video on screen after ' + ms + 'ms');
@@ -603,31 +606,34 @@
   }
   bindVideo(vid);
 
-  // Two videos in a row on the LCB2K (Android WebView): the second one decoded (~23 frames per
-  // second) but the picture stayed on its first frame. A video that comes after an image always
-  // played, because the previous video had been released seconds before. So before a video that
-  // follows a video: release the old decoder, wait SWITCH_GAP_MS, then load the new file into a
-  // brand new <video> element (p1.4 did the new element without the wait, and it did not help).
-  var SWITCH_GAP_MS = 600;
+  // Two videos in a row on the LCB2K (Android WebView): the second one - whichever file - decodes
+  // (~23 frames per second) but the picture stays on its first frame. What fails: changing the file
+  // at once (p1.3), a new <video> element (p1.4), a new element after 0.6s (p1.5), opacity under 1
+  // (p1.6). What always works: a video after images, i.e. the SAME element, released, idle for
+  // seconds. So p1.8 copies that: same element, release, wait SWITCH_GAP_MS, load the new file.
+  var SWITCH_GAP_MS = 1500;
+  // Per-video frame counts (decoded / dropped while on screen), last 6, sent in the status as
+  // "videos": tells from the data whether a video played or sat on one frame.
+  var vstats = [], vcur = null;
+  function openVStat() {
+    var fc = frameCounts();
+    vcur = fc ? { n: curItem ? curItem.name : '?', t: new Date().getTime(), d: fc[0], x: fc[1] } : null;
+  }
+  function closeVStat() {
+    if (!vcur) return;
+    var fc = frameCounts();
+    if (fc) {
+      vstats.push({ n: vcur.n, s: Math.round((new Date().getTime() - vcur.t) / 100) / 10, dec: fc[0] - vcur.d, drop: fc[1] - vcur.x, at: new Date().toISOString() });
+      if (vstats.length > 6) vstats.shift();
+    }
+    vcur = null;
+  }
   function releaseVideo() {
+    closeVStat();
     try { vid.pause(); } catch (e) {}
     vid.removeAttribute('src');
     try { vid.load(); } catch (e) {}
     vid.className = 'layer'; vid.style.zIndex = '1'; vidShown = false;
-  }
-  function freshVideo() {
-    var old = vid, v = document.createElement('video');
-    v.id = 'vid'; v.className = 'layer';
-    v.muted = true; v.setAttribute('muted', ''); v.setAttribute('playsinline', ''); v.setAttribute('webkit-playsinline', '');
-    v.setAttribute('preload', 'auto'); v.setAttribute('poster', old.getAttribute('poster') || '');
-    try { old.pause(); } catch (e) {}
-    old.removeEventListener('timeupdate', revealVideo, false);
-    old.removeEventListener('playing', revealVideo, false);
-    old.removeEventListener('error', onVideoError, false);
-    if (old.getAttribute('src')) { old.removeAttribute('src'); try { old.load(); } catch (e) {} }
-    old.parentNode.replaceChild(v, old);
-    vid = v; vidShown = false;
-    bindVideo(v);
   }
 
   // Video can't start (decoder busy, stuck load): reload it; if it happens on two video
@@ -794,6 +800,7 @@
       stuck_videos: stuckTotal,
       video_fps: fps.now, video_fps_worst: fps.worst, video_dropped: fps.dropped,
       video_size: fps.w ? fps.w + 'x' + fps.h : null,
+      videos: vstats,
       boot_ms: firstPicMs,
       pending_plays: plays.length,
       plays_lost: playsLost, // {from, to: epoch ms, n}: plays dropped before they could be sent
@@ -875,5 +882,5 @@
   setInterval(heartbeat, 60000);
 
   // test hook (used by automated tests only)
-  window.__player = { planAt: planAt, now: now, state: function () { return { cur: curItem, pendingVid: pendingVid, vidShown: vidShown, frontImg: frontImg, plays: plays.length, ready: ready }; } };
+  window.__player = { planAt: planAt, now: now, status: function () { return statusObj(); }, state: function () { return { cur: curItem, pendingVid: pendingVid, vidShown: vidShown, frontImg: frontImg, plays: plays.length, ready: ready }; } };
 })();

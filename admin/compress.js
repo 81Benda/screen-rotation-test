@@ -25,31 +25,41 @@ function getFFmpeg(onStep) {
 // Bits per second of a video file.
 export const bitrate = (sizeBytes, durationSec) => (durationSec > 0 ? (sizeBytes * 8) / durationSec : 0);
 
-// What the screen players can decode smoothly. Measured on the LCB2K (Chrome 73):
-// 540x960 at 0.3 Mbps played smoothly; 1920x1080 at ~15 Mbps (and at 4.4 Mbps) stuttered.
-// The user wants the picture size kept as it is, so re-encoding never changes the resolution:
-// it only lowers the file size (bitrate) and makes the video as cheap to decode as possible:
-// H.264 Baseline (no B-frames, no CABAC), at most 25 frames per second, about 0.06 bits per
-// pixel per frame (about 3 Mbps for 1920x1080). 1080p may still drop frames on the LCB2K:
-// check the frames-per-second reading in the screen status.
+// What the screen players can play smoothly. Measured on the LCB2K (Android ARM, Mali-450 MP GPU,
+// Chrome 73, 1920x1080 LCD panel), 17.12.2026: the screen draws about 40 million video pixels per
+// second. Frames decoded per second / frames dropped, H.264 Baseline 25fps:
+//   1920x1080: 18-20 / 28-35%   1600x900: 24.0-24.4 / 9-12%   1440x810: 24.6 / 5-7%   1280x720: 24.6-24.8 / 4-7%
+// So videos are re-encoded to fit in 1440x810 (810x1440 for portrait), the largest size that plays
+// smoothly; the screen stretches them to full size. Also: H.264 Baseline (no B-frames, no CABAC),
+// at most 25 frames per second, about 0.06 bits per pixel per frame (about 1.75 Mbps for 1440x810).
+// For full 1080p quality, use the screen's own (VNNOX) video playback instead of this player.
 const MAX_FPS = 25;
 const kbpsFor = (w, h) => Math.round(Math.max(400, Math.min(3500, (w * h * MAX_FPS * 0.06) / 1000)));
 
-// The size a video is encoded to: the video's own size (only rounded to even numbers, which
-// H.264 needs). The screen size is not used: the picture is never scaled.
+// The largest picture the screens play smoothly (see above). Portrait videos use it turned on its side.
+export const MAX_LONG = 1440, MAX_SHORT = 810;
+
+// The size a video is encoded to: the video's own size, scaled down (aspect ratio kept) to fit in
+// 1440x810, or 810x1440 for a portrait video; never scaled up. Rounded to even numbers (H.264 needs it).
 export function videoSize(info) {
-  const w = Math.max(2, Math.round(info.width || 960)), h = Math.max(2, Math.round(info.height || 540));
-  return { width: w - (w % 2), height: h - (h % 2) };
+  const w0 = Math.max(2, Math.round(info.width || 960)), h0 = Math.max(2, Math.round(info.height || 540));
+  const [bw, bh] = w0 >= h0 ? [MAX_LONG, MAX_SHORT] : [MAX_SHORT, MAX_LONG];
+  const k = Math.min(1, bw / w0, bh / h0);
+  const even = (n) => Math.max(2, Math.round(n * k / 2) * 2);
+  return { width: k < 1 ? even(w0) : w0 - (w0 % 2), height: k < 1 ? even(h0) : h0 - (h0 % 2) };
 }
 
+// Is the picture bigger than the screens play smoothly?
+export const tooLarge = (info) => (info.width || 0) * (info.height || 0) > MAX_LONG * MAX_SHORT * 1.05;
+
 // Should this video be re-encoded before it goes to the screens?
-// info: {width, height, duration, size}. Only a heavy file (high bitrate for its size) is
-// re-encoded; videos this page already encoded pass.
+// info: {width, height, duration, size}. A video bigger than 1440x810, or a heavy file (high
+// bitrate for its size), is re-encoded; videos this page already encoded pass.
 // A video with more than 30 frames per second (e.g. 60fps) is always re-encoded, even when it is
 // light: the LCB2K decodes about 20 frames per second of 1080p60, drops the rest and the picture
 // looks frozen (KIWI 1920x1080 60fps at 2.8 Mbps, 17.12.2026).
 export function needsCompression(info) {
-  if (info.fps > 31) return true;
+  if (info.fps > 31 || tooLarge(info)) return true;
   return bitrate(info.size, info.duration) > kbpsFor(info.width || 960, info.height || 540) * 1000 * 1.35;
 }
 

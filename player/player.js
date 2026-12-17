@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.10';
+  var VERSION = 'p1.11';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -793,10 +793,48 @@
     if (fps.lastDec < 0 || t - fps.lastT >= 1900) { fps.lastDec = fc[0]; fps.lastDrop = fc[1]; fps.lastT = t; }
   }
 
+  // What the device says about itself, read once at boot: is there a real GPU (or a software
+  // one like SwiftShader), and does Chrome decode H.264 in hardware ("p" = powerEfficient)?
+  // On the LCB2K 1080p decodes at a fixed ~20 frames per second whatever the file, which looks
+  // like software decoding; this tells which.
+  var devInfo = null;
+  function readDevice() {
+    var d = { platform: navigator.platform, cores: navigator.hardwareConcurrency || null, mem: navigator.deviceMemory || null,
+      screen: screen.width + 'x' + screen.height, dpr: window.devicePixelRatio || 1, gpu: null, dec: {} };
+    try {
+      var cv = document.createElement('canvas'), gl = cv.getContext('webgl') || cv.getContext('experimental-webgl');
+      if (gl) {
+        var ext = gl.getExtension('WEBGL_debug_renderer_info');
+        d.gpu = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+        var lose = gl.getExtension('WEBGL_lose_context'); if (lose) lose.loseContext();
+      } else d.gpu = 'no webgl';
+    } catch (e) { d.gpu = 'error'; }
+    devInfo = d;
+    var mc = navigator.mediaCapabilities;
+    if (!mc || !mc.decodingInfo) { d.dec = 'no mediaCapabilities'; return; }
+    var tests = [
+      ['h264_1080_base', 'video/mp4; codecs="avc1.42E028"', 1920, 1080, 3000000],
+      ['h264_1080_main', 'video/mp4; codecs="avc1.4D4028"', 1920, 1080, 3000000],
+      ['h264_1080_high', 'video/mp4; codecs="avc1.640028"', 1920, 1080, 3000000],
+      ['h264_720_base', 'video/mp4; codecs="avc1.42E01F"', 1280, 720, 2000000],
+      ['vp9_1080', 'video/webm; codecs="vp9"', 1920, 1080, 3000000]
+    ];
+    function one(t) {
+      try {
+        mc.decodingInfo({ type: 'file', video: { contentType: t[1], width: t[2], height: t[3], bitrate: t[4], framerate: 25 } })
+          .then(function (r) { d.dec[t[0]] = (r.supported ? 's' : '-') + (r.smooth ? 'm' : '-') + (r.powerEfficient ? 'p' : '-'); },
+                function (e) { d.dec[t[0]] = 'err'; });
+      } catch (e) { d.dec[t[0]] = 'err'; }
+    }
+    for (var i = 0; i < tests.length; i++) one(tests[i]);
+  }
+  try { readDevice(); } catch (e) {}
+
   function statusObj() {
     var mc = mediaCounts();
     return {
       v: VERSION,
+      device: devInfo,
       showing: curItem ? { slot: curItem.slotLabel, creative: curItem.name, kind: curItem.kind } : null,
       media: mc,
       schedule_at: schedOkAt ? new Date(schedOkAt).toISOString() : null,

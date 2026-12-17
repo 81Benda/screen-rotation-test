@@ -593,6 +593,7 @@ async function groupPage(id) {
       ${list.map((c) => {
         const w = creativeWarnings(c);
         return h`<article class="tile ${c.enabled ? '' : 'off'}" data-cr="${c.id}">
+          <button type="button" class="icon trash" data-a="trash" title="הסרה מהסלוט" aria-label="הסרה מהסלוט"><svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg></button>
           <a class="pic" href="${esc(mediaUrl(c.file_path))}" target="_blank" rel="noopener" title="צפייה בקובץ">
             ${frame(group, thumbOf(c), 160, 130, h`<span class="badge">${c.kind === 'video' ? '▶ ' : ''}${playSecs(c, group)} שנ'</span>`)}
           </a>
@@ -813,6 +814,12 @@ async function groupPage(id) {
         } catch (e) { fail(e, 'כיווץ'); shrink.disabled = false; prog.textContent = ''; }
       };
       $('[data-a=delcr]', row).onclick = () => removeEverywhere(c);
+      // trash in the corner: removes the graphic from this slot only (the file stays in the bank)
+      $('[data-a=trash]', row).onclick = async () => {
+        if (!(await confirmBox(`להסיר את "${c.name}" מהסלוט הזה?\nהקובץ נשאר בבנק. המסכים יתעדכנו תוך כ-2 דקות.`))) return;
+        const { error } = await db.from('creatives').delete().eq('id', c.id);
+        if (!fail(error, 'הסרה')) { toast('הוסר מהסלוט. המסכים יתעדכנו תוך כ-2 דקות'); route(); }
+      };
     });
     // upload (button or drag and drop), or pick from the bank
     const input = $('[data-a=upload]', el), drop = $('.drop', el), prog = $('[data-progress]', el);

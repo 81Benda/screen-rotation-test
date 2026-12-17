@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.4';
+  var VERSION = 'p1.5';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -533,8 +533,18 @@
     if (vid.getAttribute('src') === objUrl && vid.readyState >= 1) {
       try { vid.currentTime = offset > 0.4 ? offset : 0; } catch (e) {}
       seekAndPlay();
-    } else {
-      if (vid.getAttribute('src')) freshVideo();
+    } else if (vid.getAttribute('src')) {
+      // Another file is in the element (usually the video that just ended). Release its decoder
+      // first and give the device a moment before the new file asks for one; meanwhile the new
+      // video's first frame (poster) stays on screen.
+      releaseVideo();
+      setTimeout(function () {
+        if (token !== playToken) return;
+        freshVideo();
+        start();
+      }, SWITCH_GAP_MS);
+    } else start();
+    function start() {
       vid.addEventListener('loadedmetadata', seekAndPlay, false);
       vid.src = objUrl;
       try { vid.load(); } catch (e) {}
@@ -569,10 +579,18 @@
   }
   bindVideo(vid);
 
-  // A new video file always goes into a brand new <video> element. On the LCB2K (Android
-  // WebView) changing the file of an element that just played another video left the picture
-  // frozen on its first frame while the sound/decoder ran on, so the second of two videos in a
-  // row (and the one after it, every other loop) looked like a still image.
+  // Two videos in a row on the LCB2K (Android WebView): the second one decoded (~23 frames per
+  // second) but the picture stayed on its first frame. A video that comes after an image always
+  // played, because the previous video had been released seconds before. So before a video that
+  // follows a video: release the old decoder, wait SWITCH_GAP_MS, then load the new file into a
+  // brand new <video> element (p1.4 did the new element without the wait, and it did not help).
+  var SWITCH_GAP_MS = 600;
+  function releaseVideo() {
+    try { vid.pause(); } catch (e) {}
+    vid.removeAttribute('src');
+    try { vid.load(); } catch (e) {}
+    vid.className = 'layer'; vidShown = false;
+  }
   function freshVideo() {
     var old = vid, v = document.createElement('video');
     v.id = 'vid'; v.className = 'layer';

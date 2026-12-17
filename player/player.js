@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.3';
+  var VERSION = 'p1.4';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -534,6 +534,7 @@
       try { vid.currentTime = offset > 0.4 ? offset : 0; } catch (e) {}
       seekAndPlay();
     } else {
+      if (vid.getAttribute('src')) freshVideo();
       vid.addEventListener('loadedmetadata', seekAndPlay, false);
       vid.src = objUrl;
       try { vid.load(); } catch (e) {}
@@ -550,9 +551,7 @@
       if (ms > 1500) log('video on screen after ' + ms + 'ms');
     }
   }
-  vid.addEventListener('timeupdate', revealVideo, false);
-  vid.addEventListener('playing', revealVideo, false);
-  vid.addEventListener('error', function () {
+  function onVideoError() {
     if (!vid.getAttribute('src') || !curItem || curItem.kind !== 'video') return;
     var code = vid.error ? vid.error.code : '?';
     log('VIDEO ERROR ' + code + ' in ' + curItem.name + ' (3=decode 4=unsupported)', true);
@@ -562,7 +561,32 @@
       releaseBlob(curItem.url);
       curKey = null;
     }
-  }, false);
+  }
+  function bindVideo(v) {
+    v.addEventListener('timeupdate', revealVideo, false);
+    v.addEventListener('playing', revealVideo, false);
+    v.addEventListener('error', onVideoError, false);
+  }
+  bindVideo(vid);
+
+  // A new video file always goes into a brand new <video> element. On the LCB2K (Android
+  // WebView) changing the file of an element that just played another video left the picture
+  // frozen on its first frame while the sound/decoder ran on, so the second of two videos in a
+  // row (and the one after it, every other loop) looked like a still image.
+  function freshVideo() {
+    var old = vid, v = document.createElement('video');
+    v.id = 'vid'; v.className = 'layer';
+    v.muted = true; v.setAttribute('muted', ''); v.setAttribute('playsinline', ''); v.setAttribute('webkit-playsinline', '');
+    v.setAttribute('preload', 'auto'); v.setAttribute('poster', old.getAttribute('poster') || '');
+    try { old.pause(); } catch (e) {}
+    old.removeEventListener('timeupdate', revealVideo, false);
+    old.removeEventListener('playing', revealVideo, false);
+    old.removeEventListener('error', onVideoError, false);
+    if (old.getAttribute('src')) { old.removeAttribute('src'); try { old.load(); } catch (e) {} }
+    old.parentNode.replaceChild(v, old);
+    vid = v; vidShown = false;
+    bindVideo(v);
+  }
 
   // Video can't start (decoder busy, stuck load): reload it; if it happens on two video
   // slots in a row, reload the page (at most once per 5 minutes). Pilot v6 recipe.

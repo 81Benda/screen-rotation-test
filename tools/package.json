@@ -1,0 +1,11 @@
+{
+  "name": "screen-rotation-tools",
+  "private": true,
+  "description": "Checks for the repository. The site itself has no build step.",
+  "scripts": {
+    "check:es5": "node check-es5.js"
+  },
+  "devDependencies": {
+    "acorn": "^8.14.0"
+  }
+}

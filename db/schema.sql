@@ -631,3 +631,138 @@ end $$;
 revoke all on function public.check_outages() from public, anon, authenticated;
 
 select cron.schedule('check-outages', '*/5 * * * *', 'select public.check_outages()');
+
+-- =====================================================================================
+-- v6 (PRD V0.8-V0.15): a file made for each playlist size, shared assignments, and a screen
+-- size that must match its playlist.
+-- =====================================================================================
+
+-- A file made from a bank graphic for one playlist size and fit: images drawn at exactly the
+-- playlist's size; videos in the playlist's shape, at most 1,166,400 pixels per frame (as
+-- 1440x810), 25 fps, H.264 Baseline, no sound. Playlists of the same size and fit share it.
+-- The bank keeps the original (media.file_path); the screens play the variant.
+create table if not exists public.media_variants (
+  id uuid primary key default gen_random_uuid(),
+  media_id uuid not null references public.media(id) on delete cascade,
+  width int not null,               -- the playlist size it was made for
+  height int not null,
+  fit text not null check (fit in ('contain', 'cover', 'fill')),
+  file_path text not null unique,   -- in the "media" bucket (may be the original, for an image of exactly that size)
+  poster_path text,
+  file_width int,                   -- the file's own size (a video can be smaller than the playlist)
+  file_height int,
+  duration numeric,
+  size_bytes bigint,
+  created_at timestamptz not null default now(),
+  unique (media_id, width, height, fit)
+);
+alter table public.media_variants enable row level security;
+drop policy if exists admin_all on public.media_variants;
+create policy admin_all on public.media_variants for all to authenticated using (public.is_admin()) with check (public.is_admin());
+
+-- variant_id: the file the screens play (null = the bank original, as before v6).
+-- link_id: a shared assignment ("שיבוץ משותף"), made from the bank to several playlists at once.
+-- Its creatives share dates, play time and weight. Null = independent.
+alter table public.creatives add column if not exists variant_id uuid references public.media_variants(id) on delete set null;
+alter table public.creatives add column if not exists link_id uuid;
+create index if not exists creatives_variant_idx on public.creatives(variant_id);
+create index if not exists creatives_link_idx on public.creatives(link_id) where link_id is not null;
+
+-- New creative, or another file for it: copy the file fields from the variant, else from the bank.
+create or replace function public.creatives_link_media()
+returns trigger language plpgsql set search_path = public as $$
+declare m public.media; v public.media_variants;
+begin
+  if tg_op = 'UPDATE' and new.variant_id is not distinct from old.variant_id and new.media_id is not distinct from old.media_id then
+    return new;
+  end if;
+  if new.variant_id is not null then
+    select * into v from public.media_variants where id = new.variant_id;
+    if not found then raise exception 'file variant % does not exist', new.variant_id; end if;
+    if new.media_id is null then new.media_id := v.media_id; end if;
+    if v.media_id <> new.media_id then raise exception 'the variant belongs to another graphic'; end if;
+    select * into m from public.media where id = new.media_id;
+    new.kind := m.kind; new.file_path := v.file_path; new.poster_path := coalesce(v.poster_path, m.poster_path);
+    new.width := coalesce(v.file_width, v.width); new.height := coalesce(v.file_height, v.height);
+    new.duration := coalesce(v.duration, m.duration); new.size_bytes := v.size_bytes;
+  elsif new.media_id is not null then
+    select * into m from public.media where id = new.media_id;
+    if not found then raise exception 'graphic % is not in the bank', new.media_id; end if;
+    new.kind := m.kind; new.file_path := m.file_path; new.poster_path := m.poster_path;
+    new.width := m.width; new.height := m.height; new.duration := m.duration; new.size_bytes := m.size_bytes;
+  elsif tg_op = 'INSERT' and new.file_path is not null then
+    insert into public.media (name, kind, file_path, poster_path, width, height, duration, size_bytes)
+    values (new.name, new.kind, new.file_path, new.poster_path, new.width, new.height, new.duration, new.size_bytes)
+    on conflict (file_path) do update set file_path = excluded.file_path
+    returning id into new.media_id;
+  end if;
+  return new;
+end $$;
+drop trigger if exists creatives_link_media on public.creatives;
+create trigger creatives_link_media before insert or update of variant_id, media_id on public.creatives
+for each row execute function public.creatives_link_media();
+
+-- A bank file changed: only creatives that still play the original follow it.
+create or replace function public.media_sync_creatives()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  update public.creatives set kind = new.kind, file_path = new.file_path, poster_path = new.poster_path,
+    width = new.width, height = new.height, duration = new.duration, size_bytes = new.size_bytes
+  where media_id = new.id and variant_id is null;
+  return new;
+end $$;
+
+-- Shared assignment: a change of dates, play time or weight in one playlist goes to all of them.
+-- (Enabled and removal stay per creative; the admin pages remove all of a shared one together.)
+create or replace function public.creatives_sync_link()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  if new.link_id is not null and pg_trigger_depth() = 1
+     and (new.start_date, new.end_date, new.play_seconds, new.weight)
+         is distinct from (old.start_date, old.end_date, old.play_seconds, old.weight) then
+    update public.creatives set start_date = new.start_date, end_date = new.end_date,
+      play_seconds = new.play_seconds, weight = new.weight
+    where link_id = new.link_id and id <> new.id;
+  end if;
+  return null;
+end $$;
+drop trigger if exists creatives_sync_link on public.creatives;
+create trigger creatives_sync_link after update of start_date, end_date, play_seconds, weight on public.creatives
+for each row execute function public.creatives_sync_link();
+
+-- A screen has its playlist's size. A screen of another size can't be added to a playlist or
+-- moved into one; with no size given it gets the playlist's. (Screens saved before v6 keep
+-- their size until they are edited.)
+create or replace function public.screens_check_size()
+returns trigger language plpgsql set search_path = public as $$
+declare g public.groups;
+begin
+  select * into g from public.groups where id = new.group_id;
+  if g.width is null or g.height is null then return new; end if;
+  if new.width is null or new.height is null then
+    new.width := g.width; new.height := g.height;
+  elsif new.width <> g.width or new.height <> g.height then
+    if tg_op = 'INSERT' or new.group_id is distinct from old.group_id
+       or new.width is distinct from old.width or new.height is distinct from old.height then
+      raise exception 'הרשימה מוגדרת ל-%x%. למסך בגודל אחר צריך רשימה אחרת', g.width, g.height using errcode = '23514';
+    end if;
+  end if;
+  return new;
+end $$;
+drop trigger if exists screens_check_size on public.screens;
+create trigger screens_check_size before insert or update on public.screens
+for each row execute function public.screens_check_size();
+
+-- A playlist that changes size takes its screens with it.
+create or replace function public.groups_resize_screens()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  if new.width is not null and new.height is not null then
+    update public.screens set width = new.width, height = new.height
+    where group_id = new.id and (width is distinct from new.width or height is distinct from new.height);
+  end if;
+  return null;
+end $$;
+drop trigger if exists groups_resize_screens on public.groups;
+create trigger groups_resize_screens after update of width, height on public.groups
+for each row execute function public.groups_resize_screens();

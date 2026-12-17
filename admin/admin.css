@@ -362,3 +362,5 @@ label.pl-row{cursor:pointer}
 form.card{display:flex;flex-direction:column;gap:14px}
 form.card > .small.muted{margin-top:-8px}
 form.card .bad:empty{display:none}
+.tag.link-tag{border:1px solid var(--accent-line);background:var(--accent-soft);color:var(--accent);cursor:pointer;font:inherit;font-size:12px}
+.tag.link-tag:hover{filter:brightness(.97)}

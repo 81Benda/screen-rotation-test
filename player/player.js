@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.6';
+  var VERSION = 'p1.7';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -416,10 +416,25 @@
   var firstPicMs = window.__bootPic ? window.__bootPicMs : 0;
   var stuckTotal = 0, consecStuck = 0, kicked = false, lastVT = -1, frozenTicks = 0;
 
+  // Crossfade: the new layer fades in on top (FADE_MS, CSS in index.html) while the old one stays
+  // fully on under it, and only then is the old one turned off. So there is never black between
+  // two items, just the new one coming in.
+  var FADE_MS = 500, fadeTimer = null, shownEl = null;
   function setVisible(imgIdx, showVid) {
     window.__playerTookOver = true;
-    for (var i = 0; i < imgs.length; i++) imgs[i].className = (i === imgIdx ? 'layer on' : 'layer');
-    vid.className = showVid ? 'layer on' : 'layer';
+    var inc = imgIdx >= 0 ? imgs[imgIdx] : (showVid ? vid : null);
+    var els = [imgs[0], imgs[1], vid];
+    for (var i = 0; i < els.length; i++) {
+      if (els[i] === inc) { els[i].style.zIndex = '2'; els[i].className = 'layer on'; }
+      else els[i].style.zIndex = '1';
+    }
+    shownEl = inc;
+    if (fadeTimer) clearTimeout(fadeTimer);
+    fadeTimer = setTimeout(function () {
+      fadeTimer = null;
+      var all = [imgs[0], imgs[1], vid];
+      for (var j = 0; j < all.length; j++) if (all[j] !== shownEl) all[j].className = 'layer';
+    }, inc ? FADE_MS + 50 : 0);
     frontImg = imgIdx; vidShown = showVid;
   }
 
@@ -493,7 +508,7 @@
         showImage(o, token, function () {
           startPlay(item);
           lsSet('lastpic', c.url);
-          if (prev && prev.kind === 'video') stopVideo();
+          if (prev && prev.kind === 'video') setTimeout(function () { if (curItem === item) stopVideo(); }, FADE_MS + 50);
         });
       });
     } else {
@@ -537,12 +552,15 @@
       // Another file is in the element (usually the video that just ended). Release its decoder
       // first and give the device a moment before the new file asks for one; meanwhile the new
       // video's first frame (poster) stays on screen.
-      releaseVideo();
       setTimeout(function () {
         if (token !== playToken) return;
-        freshVideo();
-        start();
-      }, SWITCH_GAP_MS);
+        releaseVideo();
+        setTimeout(function () {
+          if (token !== playToken) return;
+          freshVideo();
+          start();
+        }, SWITCH_GAP_MS);
+      }, FADE_MS + 50);
     } else start();
     function start() {
       vid.addEventListener('loadedmetadata', seekAndPlay, false);
@@ -577,8 +595,8 @@
   // the second video in a row - whichever file it is - stayed on its first frame while it decoded:
   // swapping holon and KIWI moved the freeze to the other file. The likely cause is that the new
   // video asks for that layer while the previous video still holds it.
+  // (p1.7: the 0.999 is now in index.html, video.layer.on, so the crossfade can animate it)
   function bindVideo(v) {
-    v.style.opacity = '0.999';
     v.addEventListener('timeupdate', revealVideo, false);
     v.addEventListener('playing', revealVideo, false);
     v.addEventListener('error', onVideoError, false);
@@ -595,7 +613,7 @@
     try { vid.pause(); } catch (e) {}
     vid.removeAttribute('src');
     try { vid.load(); } catch (e) {}
-    vid.className = 'layer'; vidShown = false;
+    vid.className = 'layer'; vid.style.zIndex = '1'; vidShown = false;
   }
   function freshVideo() {
     var old = vid, v = document.createElement('video');

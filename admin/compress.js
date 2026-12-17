@@ -45,8 +45,72 @@ export function videoSize(info) {
 // Should this video be re-encoded before it goes to the screens?
 // info: {width, height, duration, size}. Only a heavy file (high bitrate for its size) is
 // re-encoded; videos this page already encoded pass.
+// A video with more than 30 frames per second (e.g. 60fps) is always re-encoded, even when it is
+// light: the LCB2K decodes about 20 frames per second of 1080p60, drops the rest and the picture
+// looks frozen (KIWI 1920x1080 60fps at 2.8 Mbps, 17.12.2026).
 export function needsCompression(info) {
+  if (info.fps > 31) return true;
   return bitrate(info.size, info.duration) > kbpsFor(info.width || 960, info.height || 540) * 1000 * 1.35;
+}
+
+// Frames per second of an MP4/MOV video, read from the file's index (no decoding, no ffmpeg).
+// Returns 0 when it can't tell.
+export async function videoFps(file) {
+  try {
+    const moov = await topBox(file, 'moov');
+    if (!moov) return 0;
+    const dv = new DataView(moov);
+    for (const trak of kids(dv, 8, dv.byteLength, 'trak')) {
+      const mdia = kids(dv, trak.start, trak.end, 'mdia')[0];
+      if (!mdia) continue;
+      const hdlr = kids(dv, mdia.start, mdia.end, 'hdlr')[0];
+      if (!hdlr || fourcc(dv, hdlr.start + 8) !== 'vide') continue;
+      const mdhd = kids(dv, mdia.start, mdia.end, 'mdhd')[0];
+      const minf = kids(dv, mdia.start, mdia.end, 'minf')[0];
+      const stbl = minf && kids(dv, minf.start, minf.end, 'stbl')[0];
+      const stts = stbl && kids(dv, stbl.start, stbl.end, 'stts')[0];
+      if (!mdhd || !stts) continue;
+      const timescale = dv.getUint8(mdhd.start) === 1 ? dv.getUint32(mdhd.start + 20) : dv.getUint32(mdhd.start + 12);
+      const n = dv.getUint32(stts.start + 4);
+      let frames = 0, ticks = 0;
+      for (let i = 0, p = stts.start + 8; i < n && p + 8 <= stts.end; i++, p += 8) {
+        const count = dv.getUint32(p), delta = dv.getUint32(p + 4);
+        frames += count; ticks += count * delta;
+      }
+      if (timescale && ticks) return Math.round((frames * timescale / ticks) * 100) / 100;
+    }
+  } catch (e) { /* not an MP4 we can read */ }
+  return 0;
+}
+
+const fourcc = (dv, p) => String.fromCharCode(dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2), dv.getUint8(p + 3));
+
+// The child boxes of a box (content from start to end) with the given type: [{start, end}] of their content.
+function kids(dv, start, end, type) {
+  const out = [];
+  for (let p = start; p + 8 <= end;) {
+    let size = dv.getUint32(p), hdr = 8;
+    if (size === 1) { size = dv.getUint32(p + 8) * 4294967296 + dv.getUint32(p + 12); hdr = 16; }
+    else if (size === 0) size = end - p;
+    if (size < hdr) break;
+    if (fourcc(dv, p + 4) === type) out.push({ start: p + hdr, end: Math.min(end, p + size) });
+    p += size;
+  }
+  return out;
+}
+
+// Reads one top-level box of the file (the whole box, header included), or null.
+async function topBox(file, type) {
+  for (let p = 0; p + 8 <= file.size;) {
+    const head = new DataView(await file.slice(p, p + 16).arrayBuffer());
+    let size = head.getUint32(0);
+    if (size === 1) size = head.getUint32(8) * 4294967296 + head.getUint32(12);
+    else if (size === 0) size = file.size - p;
+    if (size < 8) return null;
+    if (fourcc(head, 4) === type) return size > 64e6 ? null : file.slice(p, p + size).arrayBuffer();
+    p += size;
+  }
+  return null;
 }
 
 // There is one ffmpeg for the whole page, so compressions run one at a time: two at once

@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.5';
+  var VERSION = 'p1.6';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -572,7 +572,13 @@
       curKey = null;
     }
   }
+  // p1.6: opacity just under 1 (invisible to the eye) keeps the video inside the page instead of
+  // on Android's separate full-screen video layer (an "overlay", which needs opacity 1). On the LCB2K
+  // the second video in a row - whichever file it is - stayed on its first frame while it decoded:
+  // swapping holon and KIWI moved the freeze to the other file. The likely cause is that the new
+  // video asks for that layer while the previous video still holds it.
   function bindVideo(v) {
+    v.style.opacity = '0.999';
     v.addEventListener('timeupdate', revealVideo, false);
     v.addEventListener('playing', revealVideo, false);
     v.addEventListener('error', onVideoError, false);

@@ -19,7 +19,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.8';
+  var VERSION = 'p1.9';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -499,6 +499,7 @@
     var token = ++playToken;
     var item = { key: p.key, slot: p.slot.id, slotLabel: p.slot.label, creative: c.id, name: c.name, kind: c.kind, url: c.url, start: p.start, end: p.end };
     closeVStat();
+    wantSrc = null; // events of the video that is ending must not reveal the next one
     var prev = curItem;
     curItem = item;
     kicked = false; lastVT = -1; frozenTicks = 0;
@@ -547,6 +548,7 @@
       if (pr && pr['catch']) pr['catch'](function (e) { if (token === playToken) log('play() rejected: ' + (e && e.name), true); });
     }
     vid.muted = true;
+    wantSrc = objUrl;
     if (vid.getAttribute('src') === objUrl && vid.readyState >= 1) {
       try { vid.currentTime = offset > 0.4 ? offset : 0; } catch (e) {}
       seekAndPlay();
@@ -571,8 +573,15 @@
     }
   }
 
+  // The video waiting to go on screen. THE "second video frozen" bug (p1.3-p1.8): while the next
+  // video's poster was loading, the previous video was still playing and its timeupdate/playing
+  // events passed the checks below, so the NEW video was marked as on screen; then the poster
+  // went up on top and the real new video played hidden under it until the slot ended (frames
+  // decoded, picture = poster = "frozen first frame"). Only events of the expected file count.
+  var wantSrc = null;
   function revealVideo() {
     if (!pendingVid || !curItem || curItem.kind !== 'video') return;
+    if (!wantSrc || vid.getAttribute('src') !== wantSrc) return;
     if (vid.currentTime > 0.05 && !vid.paused && !vid.seeking && vid.readyState >= 2) {
       pendingVid = false; consecStuck = 0;
       setVisible(-1, true);
@@ -611,7 +620,9 @@
   // at once (p1.3), a new <video> element (p1.4), a new element after 0.6s (p1.5), opacity under 1
   // (p1.6). What always works: a video after images, i.e. the SAME element, released, idle for
   // seconds. So p1.8 copies that: same element, release, wait SWITCH_GAP_MS, load the new file.
-  var SWITCH_GAP_MS = 1500;
+  // p1.9: the real cause was elsewhere (see wantSrc); the wait is kept short, only to let go of
+  // the old decoder.
+  var SWITCH_GAP_MS = 300;
   // Per-video frame counts (decoded / dropped while on screen), last 6, sent in the status as
   // "videos": tells from the data whether a video played or sat on one frame.
   var vstats = [], vcur = null;

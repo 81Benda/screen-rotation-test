@@ -3,7 +3,7 @@
 // Words: a "group" in the database is a "רשימת ניגון" (playlist) on screen. Every playlist
 // has one screen size, and all previews of it are drawn at that size.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-import { needsCompression, compressVideo, bitrate } from './compress.js';
+import { needsCompression, compressVideo, bitrate, videoFps } from './compress.js';
 
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
@@ -241,6 +241,7 @@ async function probeFile(file) {
   const isImage = /^image\//.test(file.type) || /\.(jpe?g|png|gif|webp)$/i.test(file.name);
   if (!isVideo && !isImage) throw new Error('סוג קובץ לא נתמך: ' + file.name);
   const info = isVideo ? await probeVideo(file) : await probeImage(file);
+  if (isVideo) info.fps = await videoFps(file);
   return { ...info, isVideo };
 }
 
@@ -600,7 +601,8 @@ async function groupPage(id) {
               <label class="switch sm" title="פעיל"><input type="checkbox" data-f="enabled" ${c.enabled ? 'checked' : ''}><span></span></label></div>
             <div class="meta">${c.kind === 'video' ? 'סרטון' : 'תמונה'} · ${dims(c.width, c.height)} · ${fmtSize(c.size_bytes)}</div>
             ${w.length ? h`<div class="tags">${w.map(([cls, t]) => h`<span class="tag ${cls}">${esc(t)}</span>`).join('')}</div>` : ''}
-            ${heavyVideo(c) ? '<button data-a="shrink" class="primary wide">כיווץ הסרטון</button>' : ''}
+            ${heavyVideo(c) ? '<button data-a="shrink" class="primary wide">כיווץ הסרטון</button>'
+              : c.kind === 'video' ? '<button data-a="shrink" class="wide" title="מקודד מחדש ל-25 פריימים לשנייה, באותה רזולוציה. לסרטון שנתקע או מגמגם במסך (למשל סרטון של 60 פריימים לשנייה)">כיווץ ל-25 פריימים</button>' : ''}
             <details><summary>זמנים ותאריכים</summary>
               <div class="fields">
                 <label>זמן ניגון (שניות)<input type="number" step="0.5" min="1" max="600" data-f="play_seconds" value="${c.play_seconds ?? ''}" placeholder="${playSecs({ ...c, play_seconds: null }, group)} (ברירת מחדל)"></label>

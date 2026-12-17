@@ -3,7 +3,7 @@
 // Words: a "group" in the database is a "רשימת ניגון" (playlist) on screen. Every playlist
 // has one screen size, and all previews of it are drawn at that size.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-import { needsCompression, compressVideo, bitrate, videoFps } from './compress.js';
+import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
@@ -78,7 +78,8 @@ const sameSize = (m, g) => !!sizeOf(g) && m.width === g.width && m.height === g.
 const fitNote = (m, g) => (sizeOf(g) && m.width && m.height && !sameSize(m, g) ? 'הותאם מ-' + dimsText(m.width, m.height) + ' ל-' + dimsText(g.width, g.height) : '');
 // How much stretching to the playlist's size distorts a graphic: 0.25 = one side 25% wider than it should be.
 // Only a playlist that stretches (fit "fill", the default) distorts; margins and crop keep the shape.
-const MAX_DISTORTION = 0.1;
+// Any other shape gets the alert (PRD V0.8); 1% leaves room for rounding (1920x1088).
+const MAX_DISTORTION = 0.01;
 function distortion(m, g) {
   if (!sizeOf(g) || !m.width || !m.height || fitCss(g) !== 'fill') return 0;
   const a = m.width / m.height, b = g.width / g.height;
@@ -86,8 +87,8 @@ function distortion(m, g) {
 }
 const distorted = (m, g) => distortion(m, g) > MAX_DISTORTION;
 const pct = (x) => Math.round(x * 100) + '%';
-// "עיוות 125%: מומלץ להעלות גרפיקה בגודל 2560×640" when stretching distorts more than 10%.
-const distortNote = (m, g) => (distorted(m, g) ? 'עיוות ' + pct(distortion(m, g)) + ': מומלץ להעלות גרפיקה בגודל ' + dimsText(g.width, g.height) : '');
+// "יחס מידות שונה, הגרפיקה תיראה מעוותת (125%). מומלץ להעלות גרפיקה בגודל 2560×640" when the shapes differ.
+const distortNote = (m, g) => (distorted(m, g) ? 'יחס מידות שונה, הגרפיקה תיראה מעוותת (' + pct(distortion(m, g)) + '). מומלץ להעלות גרפיקה בגודל ' + dimsText(g.width, g.height) : '');
 // A box with the playlist's shape that fits in maxW x maxH (a wide strip, a tall column...).
 function frameStyle(g, maxW, maxH) {
   const s = sizeOf(g) || { width: 16, height: 9 };
@@ -98,10 +99,6 @@ function frameStyle(g, maxW, maxH) {
 }
 // A graphic drawn the way the screens of this playlist will show it.
 const frame = (g, src, maxW, maxH, extra = '') => h`<span class="frame" style="${frameStyle(g, maxW, maxH)}">${src ? h`<img loading="lazy" src="${esc(src)}" alt="" style="object-fit:${fitCss(g)}">` : ''}${extra}</span>`;
-const maxSize = (groups) => {
-  const s = groups.map(sizeOf).filter(Boolean);
-  return s.length ? { width: Math.max(...s.map((x) => x.width)), height: Math.max(...s.map((x) => x.height)) } : null;
-};
 
 function screenState(s) {
   if (!s.last_seen) return { cls: '', text: 'לא התחבר עדיין', off: null };
@@ -207,6 +204,8 @@ function planner(group, slots, creatives) {
 }
 
 // ------------------------------------------------------------------ media: probe and upload to the bank
+// Only these can play on the screens (PRD 4.5): JPG and PNG images, MP4 videos.
+const ACCEPT = 'image/jpeg,image/png,video/mp4,.jpg,.jpeg,.png,.mp4';
 function probeImage(file) {
   return new Promise((resolve, reject) => {
     const u = URL.createObjectURL(file), im = new Image();
@@ -223,7 +222,7 @@ function probeVideo(file) {
     v.muted = true; v.playsInline = true; v.preload = 'auto';
     let done = false;
     const finish = (err, val) => { if (done) return; done = true; URL.revokeObjectURL(u); err ? reject(err) : resolve(val); };
-    v.onerror = () => finish(new Error('הדפדפן לא מצליח לקרוא את הסרטון. מומלץ MP4 (H.264)'));
+    v.onerror = () => finish(new Error('הדפדפן לא מצליח לקרוא את הסרטון. צריך MP4 (H.264)'));
     v.onloadedmetadata = () => { v.currentTime = Math.min(0.05, (v.duration || 1) / 2); };
     v.onseeked = () => {
       const c = document.createElement('canvas');
@@ -237,30 +236,24 @@ function probeVideo(file) {
 }
 
 async function probeFile(file) {
-  const isVideo = /^video\//.test(file.type) || /\.(mp4|m4v|mov|webm)$/i.test(file.name);
-  const isImage = /^image\//.test(file.type) || /\.(jpe?g|png|gif|webp)$/i.test(file.name);
-  if (!isVideo && !isImage) throw new Error('סוג קובץ לא נתמך: ' + file.name);
+  const isVideo = file.type === 'video/mp4' || /\.mp4$/i.test(file.name);
+  const isImage = /^image\/(jpeg|png)$/.test(file.type) || /\.(jpe?g|png)$/i.test(file.name);
+  if (!isVideo && !isImage) {
+    throw new Error(/^video\//.test(file.type) || /\.(mov|m4v|webm|avi|mkv|wmv)$/i.test(file.name)
+      ? 'רק סרטוני MP4 מתנגנים במסכים. ' + file.name + ' לא הועלה'
+      : 'סוג קובץ לא נתמך: ' + file.name + '. אפשר JPG, PNG או MP4');
+  }
   const info = isVideo ? await probeVideo(file) : await probeImage(file);
-  if (isVideo) info.fps = await videoFps(file);
+  if (isVideo) { info.fps = await videoFps(file); info.codec = await videoCodec(file); info.size = file.size; }
   return { ...info, isVideo };
 }
 
-// Puts one file in the bank (storage + media row) and returns the media row.
-// Heavy videos are re-encoded first, to a smaller file at the same resolution.
-async function storeMedia(file, info, target, onStep) {
+// Puts the original file in the bank (storage + media row) and returns the media row. What
+// the screens play is made from it for each playlist size (ensureVariant).
+async function storeMedia(file, info, onStep) {
   const isVideo = info.isVideo;
-  const name = baseName(file.name);
-  if (isVideo && needsCompression({ ...info, size: file.size }, target)) {
-    const poster = info.poster;
-    try {
-      file = await compressVideo(file, info, target, onStep);
-      info = { ...(await probeVideo(file)), poster, isVideo };
-    } catch (e) {
-      throw new Error('הכיווץ נכשל, הסרטון לא נשמר: ' + ((e && e.message) || e));
-    }
-  }
   const id = uuid();
-  const ext = (file.name.split('.').pop() || (isVideo ? 'mp4' : 'jpg')).toLowerCase();
+  const ext = isVideo ? 'mp4' : (file.name.split('.').pop() || 'jpg').toLowerCase();
   const path = `bank/${id}.${ext}`;
   onStep('מעלה ' + file.name + ' (' + fmtSize(file.size) + ')');
   let { error } = await db.storage.from('media').upload(path, file, { contentType: file.type || undefined, upsert: false, cacheControl: '31536000' });
@@ -272,7 +265,7 @@ async function storeMedia(file, info, target, onStep) {
     if (error) posterPath = null;
   }
   const row = {
-    name, kind: isVideo ? 'video' : 'image', file_path: path, poster_path: posterPath,
+    name: baseName(file.name), kind: isVideo ? 'video' : 'image', file_path: path, poster_path: posterPath,
     width: info.width, height: info.height, duration: isVideo ? info.duration : null, size_bytes: file.size,
   };
   const res = await db.from('media').insert(row).select().single();
@@ -291,21 +284,78 @@ async function dropFiles(paths) {
   if (ok) localStorage.removeItem(ORPHANS); else localStorage.setItem(ORPHANS, JSON.stringify(all));
 }
 
-// Creatives that point at bank files. The database copies the file fields from the bank.
-function creativeRows(items, slotId, settings = {}) {
-  return items.map((m) => ({ slot_id: slotId, media_id: m.id, name: m.name, kind: m.kind, file_path: m.file_path, ...settings }));
+// ---- the file the screens of a playlist play (PRD 4.1.2 ו, 4.5)
+// One per graphic and playlist size and fit, shared by playlists of the same size and fit:
+// images drawn at exactly the playlist's size, videos in its shape (at most 1440x810 worth of
+// pixels, 25 fps, no sound). Made in this browser; src = the original file when it is at hand.
+const variantFit = (g) => ({ width: g.width, height: g.height, fit: fitCss(g) });
+const isAdapted = (v, g) => !!(v && sizeOf(g) && v.width === g.width && v.height === g.height && v.fit === fitCss(g));
+async function ensureVariant(m, g, onStep, src = null) {
+  if (!sizeOf(g)) throw new Error('לרשימה "' + g.name + '" אין גודל מסך');
+  const t = variantFit(g);
+  const find = () => db.from('media_variants').select('*').eq('media_id', m.id).eq('width', t.width).eq('height', t.height).eq('fit', t.fit).maybeSingle();
+  let q = await find();
+  if (q.error) throw q.error;
+  if (q.data) return q.data;
+  let file = src && src.file, info = src && src.info;
+  if (!file) {
+    onStep('מוריד את ' + m.name + ' מהבנק');
+    const res = await fetch(mediaUrl(m.file_path));
+    if (!res.ok) throw new Error('הורדה מהבנק נכשלה (' + res.status + ')');
+    file = new File([await res.blob()], m.name + (m.kind === 'video' ? '.mp4' : '.' + (m.file_path.split('.').pop() || 'jpg')), { type: res.headers.get('content-type') || '' });
+    info = { width: m.width, height: m.height, duration: m.duration, size: file.size };
+    if (m.kind === 'video') { info.fps = await videoFps(file); info.codec = await videoCodec(file); }
+  }
+  const label = m.name + ' ל-' + dimsText(t.width, t.height);
+  let out = null, row = { media_id: m.id, ...t, poster_path: null };
+  if (m.kind === 'video') {
+    try { out = await makeVideo(file, info, t, (s) => onStep(s + ' · ' + label)); } catch (e) { throw new Error('הכיווץ נכשל, הסרטון לא שובץ: ' + ((e && e.message) || e)); }
+    const pi = await probeVideo(out);
+    Object.assign(row, { file_width: pi.width, file_height: pi.height, duration: pi.duration, size_bytes: out.size });
+  } else {
+    onStep('מתאים את ' + label);
+    out = await makeImage(file, info, t);
+    if (!out) Object.assign(row, { file_path: m.file_path, file_width: t.width, file_height: t.height, size_bytes: m.size_bytes });
+    else Object.assign(row, { file_width: t.width, file_height: t.height, size_bytes: out.size });
+  }
+  if (out) {
+    row.file_path = `bank/${uuid()}.${m.kind === 'video' ? 'mp4' : out.type === 'image/png' ? 'png' : 'jpg'}`;
+    onStep('מעלה ' + label + ' (' + fmtSize(out.size) + ')');
+    const up = await db.storage.from('media').upload(row.file_path, out, { contentType: out.type, upsert: false, cacheControl: '31536000' });
+    if (up.error) { await dropFiles([row.file_path]); throw up.error; }
+  }
+  const ins = await db.from('media_variants').insert(row).select().single();
+  if (ins.error) {
+    if (out) await dropFiles([row.file_path]);
+    if (ins.error.code === '23505') { q = await find(); if (!q.error && q.data) return q.data; } // made meanwhile in another tab
+    throw ins.error;
+  }
+  return ins.data;
+}
+// The variants of these graphics for every playlist in targets: Map "mediaId|groupId" -> variant.
+async function variantsFor(items, groups, onStep, srcs = {}) {
+  const out = new Map();
+  for (const m of items) for (const g of groups) out.set(m.id + '|' + g.id, await ensureVariant(m, g, onStep, srcs[m.id]));
+  return out;
+}
+
+// Creatives that point at bank files and the file made for their playlist. The database copies
+// the file fields.
+function creativeRows(items, slotId, group, settings, variants, links) {
+  return items.map((m) => ({ slot_id: slotId, media_id: m.id, variant_id: variants.get(m.id + '|' + group.id).id,
+    link_id: links[m.id] || null, name: m.name, kind: m.kind, file_path: m.file_path, ...settings }));
 }
 
 // ------------------------------------------------------------------ assign to playlists (upload and bank)
 // Choose playlists, a slot in each (or a new one), and the settings that apply to all of them.
-// items: [{name,width,height}]. Returns {targets:[{group,slot}], settings} or null.
-// preset: {groupId, slotId} starts with that playlist and slot ticked (upload from a slot).
-async function assignDialog(items, title, { allowEmpty = false, okText = 'שיבוץ', preset = null } = {}) {
+// items: [{name,width,height,src}]. Returns {targets:[{group,slot}], settings} or null.
+// only: {groupId, slotId}: upload or bank pick from a slot, to that playlist alone (PRD 4.1.2 א).
+async function assignDialog(items, title, { allowEmpty = false, okText = 'שיבוץ', only = null } = {}) {
   const [gq, sq] = await Promise.all([db.from('groups').select('*').order('name'), db.from('slots').select('id,group_id,position,label').order('position')]);
   if (fail(gq.error || sq.error, 'טעינה')) return null;
-  const groups = gq.data, slots = sq.data;
+  const groups = only ? gq.data.filter((g) => g.id === only.groupId) : gq.data, slots = sq.data;
   const known = items.filter((m) => m.width && m.height);
-  // Stretching more than 10% is allowed, but loud: the worst graphic, drawn the way this playlist will show it.
+  // Another shape is allowed, but loud: the worst graphic, drawn the way this playlist will show it.
   const fitTag = (g, known, off) => {
     const bad = known.filter((m) => distorted(m, g)).sort((a, b) => distortion(b, g) - distortion(a, g));
     const base = (off === known.length ? 'גודל שונה' : off + ' בגודל שונה') + ': יותאם ל-' + dims(g.width, g.height) + ' (' + FIT_SHORT[fitCss(g)] + ')';
@@ -315,17 +365,18 @@ async function assignDialog(items, title, { allowEmpty = false, okText = 'שיב
   };
   const inner = h`<form method="dialog"><h2 style="margin:0">${esc(title)}</h2>
     <div class="small muted">${items.length === 1 ? esc(items[0].name) : items.length + ' גרפיקות: ' + esc(items.slice(0, 3).map((m) => m.name).join(', ')) + (items.length > 3 ? '...' : '')}${known.length === 1 && items.length === 1 ? ' · ' + dims(known[0].width, known[0].height) : ''}</div>
-    <div class="label">לאילו רשימות ניגון${allowEmpty ? ' (אפשר גם לא לבחור, ואז הקבצים רק נשמרים בבנק)' : ''}</div>
+    <div class="label">${only ? 'רשימת הניגון' : 'לאילו רשימות ניגון' + (allowEmpty ? ' (אפשר גם לא לבחור, ואז הקבצים רק נשמרים בבנק)' : '')}</div>
     <div class="pl-list">${groups.map((g) => {
       const off = known.filter((m) => !sameSize(m, g)).length;
       const gs = slots.filter((s) => s.group_id === g.id);
       return h`<div class="pl-row" data-g="${g.id}">
-        <label class="row nowrap"><input type="checkbox" data-pick><b class="name">${esc(g.name)}</b>${sizeChip(g)}</label>
+        <label class="row nowrap"><input type="checkbox" data-pick ${only ? 'checked disabled' : ''}><b class="name">${esc(g.name)}</b>${sizeChip(g)}</label>
         ${off && sizeOf(g) ? fitTag(g, known, off) : ''}
         <select data-slot disabled>${gs.map((s, i) => h`<option value="${s.id}">סלוט ${i + 1}${s.label ? ': ' + esc(s.label) : ''}</option>`).join('')}<option value="new" ${gs.length ? '' : 'selected'}>+ סלוט חדש</option></select>
       </div>`;
     }).join('') || '<div class="muted">אין עדיין רשימות ניגון.</div>'}</div>
-    <div class="label">הגדרות (חלות על כל הרשימות שנבחרו)</div>
+    ${only ? '' : '<div class="small muted">שיבוץ ליותר מרשימה אחת הוא <b>שיבוץ משותף</b>: שינוי תאריכים, זמן ניגון או משקל, והסרה, יחולו על כל הרשימות. אפשר לנתק אותו אחר כך.</div>'}
+    <div class="label">הגדרות${only ? '' : ' (חלות על כל הרשימות שנבחרו)'}</div>
     <div class="fields two">
       <label>מתאריך<input type="date" name="start_date"></label>
       <label>עד תאריך<input type="date" name="end_date"></label>
@@ -338,11 +389,7 @@ async function assignDialog(items, title, { allowEmpty = false, okText = 'שיב
     $$('.pl-row', d).forEach((row) => {
       const cb = $('[data-pick]', row), sel = $('[data-slot]', row);
       cb.onchange = () => { sel.disabled = !cb.checked; row.classList.toggle('on', cb.checked); };
-      if (preset && row.dataset.g === preset.groupId) {
-        cb.checked = true; cb.onchange();
-        if (preset.slotId) sel.value = preset.slotId;
-        row.parentNode.prepend(row); // the playlist you are in comes first
-      }
+      if (only) { cb.onchange(); if (only.slotId) sel.value = only.slotId; }
     });
     $('form', d).onsubmit = (e) => {
       if (e.submitter && e.submitter.value !== 'ok') return;
@@ -352,6 +399,7 @@ async function assignDialog(items, title, { allowEmpty = false, okText = 'שיב
         .map((r) => ({ group: groups.find((g) => g.id === r.dataset.g), slot: $('[data-slot]', r).value }));
       const err = (t) => { $('[data-err]', d).textContent = t; };
       if (!targets.length && !allowEmpty) return err('בחר לפחות רשימת ניגון אחת');
+      if (targets.some((t) => !sizeOf(t.group))) return err('לרשימה "' + targets.find((t) => !sizeOf(t.group)).group.name + '" אין גודל מסך. קבע אותו בהגדרות הרשימה');
       if (f.start_date && f.end_date && f.end_date < f.start_date) return err('תאריך הסיום לפני תאריך ההתחלה');
       const ps = f.play_seconds === '' ? null : Math.max(1, Math.min(600, Math.round(parseFloat(f.play_seconds) * 10) / 10 || 10));
       done({ targets, settings: { start_date: f.start_date || null, end_date: f.end_date || null, play_seconds: ps, weight: Math.max(1, Math.min(100, parseInt(f.weight, 10) || 1)) } });
@@ -359,8 +407,12 @@ async function assignDialog(items, title, { allowEmpty = false, okText = 'שיב
   }, 'wide');
 }
 
-// Creates the creatives (and new slots) chosen in assignDialog. Returns how many were made.
-async function applyAssign(items, res) {
+// Creates the creatives (and new slots) chosen in assignDialog, each pointing at the file made
+// for its playlist. shared: one shared assignment per graphic when there are 2 or more targets.
+// Returns how many were made.
+async function applyAssign(items, res, variants, { shared = false, label = items.length === 1 ? items[0].name : '' } = {}) {
+  const links = {};
+  if (shared && res.targets.length > 1) items.forEach((m) => { links[m.id] = uuid(); });
   let n = 0;
   for (const t of res.targets) {
     let slotId = t.slot;
@@ -368,20 +420,23 @@ async function applyAssign(items, res) {
       const mx = await db.from('slots').select('position').eq('group_id', t.group.id).order('position', { ascending: false }).limit(1);
       if (mx.error) throw mx.error;
       const pos = mx.data.length ? mx.data[0].position + 1 : 1;
-      const ins = await db.from('slots').insert({ group_id: t.group.id, position: pos, label: items.length === 1 ? items[0].name : '' }).select('id').single();
+      const ins = await db.from('slots').insert({ group_id: t.group.id, position: pos, label }).select('id').single();
       if (ins.error) throw ins.error;
       slotId = ins.data.id;
-      t.slot = slotId; // a retry of a failed file goes to this same new slot
+      t.slot = slotId; // the next file, or a retry, goes to this same new slot
     }
-    const { error } = await db.from('creatives').insert(creativeRows(items, slotId, res.settings));
+    const { error } = await db.from('creatives').insert(creativeRows(items, slotId, t.group, res.settings, variants, links));
     if (error) throw error;
     n += items.length;
   }
   return n;
 }
 
-// Upload files to the bank and, optionally, to several playlists at once.
-async function uploadToPlaylists(files, onStep, preset = null) {
+// Upload files to the bank and, optionally, to playlists: each file goes to the bank, then
+// a file is made for each playlist size, then it is assigned. A file that fails at any step is
+// not assigned and is listed with "נסה שוב". only: {groupId, slotId} = from a slot, to that
+// playlist alone; otherwise several playlists make a shared assignment.
+async function uploadToPlaylists(files, onStep, only = null) {
   const probed = [];
   for (const file of Array.from(files || [])) {
     try { onStep('בודק ' + file.name); probed.push({ file, info: await probeFile(file) }); } catch (e) { fail(e, file.name); }
@@ -389,33 +444,38 @@ async function uploadToPlaylists(files, onStep, preset = null) {
   onStep('');
   if (!probed.length) return 0;
   const previews = probed.map((p) => { const b = p.file.type.startsWith('image/') ? p.file : p.info.poster; return b ? URL.createObjectURL(b) : ''; });
-  const res = await assignDialog(probed.map((p, i) => ({ name: baseName(p.file.name), width: p.info.width, height: p.info.height, src: previews[i] })), 'העלאה ושיבוץ', { allowEmpty: !preset, okText: 'העלאה', preset });
+  const res = await assignDialog(probed.map((p, i) => ({ name: baseName(p.file.name), width: p.info.width, height: p.info.height, src: previews[i] })), 'העלאה ושיבוץ', { allowEmpty: !only, okText: 'העלאה', only });
   previews.forEach((u) => u && URL.revokeObjectURL(u));
   if (!res) return 0;
-  const target = maxSize(res.targets.map((t) => t.group));
-  const stored = [], failed = [];
+  const groups = res.targets.map((t) => t.group);
+  const label = probed.length === 1 ? baseName(probed[0].file.name) : '';
+  const done = [], failed = [];
+  // one file, all the way: bank, playlist files, assignment. p.media stays set on a retry.
+  const processOne = async (p, step) => {
+    if (!p.media) p.media = await storeMedia(p.file, p.info, step);
+    if (!groups.length) return;
+    const variants = await variantsFor([p.media], groups, step, { [p.media.id]: { file: p.file, info: p.info } });
+    await applyAssign([p.media], res, variants, { shared: !only, label });
+  };
   for (const p of probed) {
-    try { stored.push(await storeMedia(p.file, p.info, target, onStep)); } catch (e) { failed.push({ ...p, error: e }); }
-  }
-  let n = 0;
-  if (stored.length && res.targets.length) {
-    try { n = await applyAssign(stored, res); } catch (e) { fail(e, 'שיבוץ'); }
+    try { await processOne(p, onStep); done.push(p.media); } catch (e) { failed.push({ ...p, error: e }); }
   }
   onStep('');
-  if (failed.length) n += await failedUploads(failed, res, target, onStep, stored.length);
-  const notes = [...new Set(stored.flatMap((m) => res.targets.map((t) => distortNote(m, t.group) || fitNote(m, t.group)).filter(Boolean)))];
-  const loud = stored.some((m) => res.targets.some((t) => distorted(m, t.group)));
-  toast(`נשמרו ${stored.length} קבצים בבנק${res.targets.length ? ` ושובצו ב-${res.targets.length} רשימות ניגון` : ''}${notes.length ? '. ' + notes.join(' · ') : ''}`, loud ? 10000 : notes.length ? 7000 : 4000);
-  return stored.length + n;
+  let n = done.length;
+  if (failed.length) n += await failedUploads(failed, processOne, onStep, done.length);
+  const notes = [...new Set(done.flatMap((m) => groups.map((g) => distortNote(m, g) || fitNote(m, g)).filter(Boolean)))];
+  const loud = done.some((m) => groups.some((g) => distorted(m, g)));
+  if (done.length) toast(`נשמרו ${done.length} קבצים בבנק${groups.length ? ` ושובצו ב-${groups.length} רשימות ניגון${!only && groups.length > 1 ? ' (שיבוץ משותף)' : ''}` : ''}${notes.length ? '. ' + notes.join(' · ') : ''}`, loud ? 10000 : notes.length ? 7000 : 4000);
+  return n;
 }
 
-// Files that did not upload (or whose video could not be compressed): each with its error and
-// "נסה שוב", which uploads just that file to the same playlists, slots and settings.
-// The files that did upload are already saved. Resolves to how many were saved on retry.
-function failedUploads(failed, res, target, onStep, okCount) {
+// Files that did not upload, or whose playlist file could not be made: each with its error and
+// "נסה שוב", which goes on from where that file stopped, to the same playlists, slots and
+// settings. The other files are already saved. Resolves to how many were saved on retry.
+function failedUploads(failed, processOne, onStep, okCount) {
   const msg = (e) => (e && e.message) || String(e);
-  const inner = h`<form method="dialog"><h2 style="margin:0">${failed.length === 1 ? 'קובץ אחד לא הועלה' : failed.length + ' קבצים לא הועלו'}</h2>
-    <div class="small muted">${okCount ? okCount + ' קבצים אחרים נשמרו. ' : ''}הקבצים האלה לא נכנסו לבנק ולא שובצו.</div>
+  const inner = h`<form method="dialog"><h2 style="margin:0">${failed.length === 1 ? 'קובץ אחד לא שובץ' : failed.length + ' קבצים לא שובצו'}</h2>
+    <div class="small muted">${okCount ? okCount + ' קבצים אחרים נשמרו. ' : ''}הקבצים האלה לא שובצו${failed.some((f) => !f.media) ? ', ומה שלא הועלה לא נכנס לבנק' : ''}.</div>
     <div class="dlist">${failed.map((f, i) => h`<div class="drow" data-i="${i}"><span style="flex:1"><b>${esc(f.file.name)}</b>
       <span class="small bad" data-msg style="display:block">${esc(msg(f.error))}</span></span>
       <button type="button" data-retry>נסה שוב</button></div>`).join('')}</div>
@@ -429,9 +489,8 @@ function failedUploads(failed, res, target, onStep, okCount) {
         const row = b.closest('[data-i]'), f = failed[+row.dataset.i];
         $$('[data-retry]', d).forEach((x) => { x.disabled = true; });
         try {
-          const m = await storeMedia(f.file, f.info, target, step);
+          await processOne(f, step);
           saved++;
-          if (res.targets.length) await applyAssign([m], res);
           row.innerHTML = h`<span style="flex:1"><b>${esc(f.file.name)}</b> <span class="tag ok">הועלה</span></span>`;
         } catch (e) {
           $('[data-msg]', row).textContent = msg(e);
@@ -461,7 +520,7 @@ async function bankPicker(group) {
       const q = $('[data-q]', d).value.trim().toLowerCase();
       $('[data-list]', d).innerHTML = all.filter((m) => !q || m.name.toLowerCase().includes(q)).map((m) => h`<label class="pick ${chosen.has(m.id) ? 'on' : ''}" data-m="${m.id}">
         <input type="checkbox" ${chosen.has(m.id) ? 'checked' : ''}>${frame(group, thumbOf(m), 150, 110)}
-        <span class="name small">${esc(m.name)}</span><span class="meta">${dims(m.width, m.height)}${sameSize(m, group) ? '' : distorted(m, group) ? ' · <span class="bad">עיוות ' + pct(distortion(m, group)) + '</span>' : ' · יותאם'}</span></label>`).join('') || '<div class="muted">אין גרפיקות.</div>';
+        <span class="name small">${esc(m.name)}</span><span class="meta">${dims(m.width, m.height)}${sameSize(m, group) ? '' : distorted(m, group) ? ' · <span class="bad">יחס מידות שונה</span>' : ' · יותאם'}</span></label>`).join('') || '<div class="muted">אין גרפיקות.</div>';
       $$('[data-m]', d).forEach((el) => {
         $('input', el).onchange = (e) => { e.target.checked ? chosen.add(el.dataset.m) : chosen.delete(el.dataset.m); el.classList.toggle('on', e.target.checked); $('[data-n]', d).textContent = chosen.size ? 'נבחרו ' + chosen.size : ''; };
       });
@@ -552,21 +611,34 @@ async function groupPage(id) {
   const group = gq.data, screens = sq.data, slots = slq.data;
   let creatives = [];
   if (slots.length) {
-    const cq = await db.from('creatives').select('*').in('slot_id', slots.map((x) => x.id)).order('created_at');
+    const cq = await db.from('creatives').select('*, media:media!creatives_media_id_fkey(*), variant:media_variants!creatives_variant_id_fkey(width,height,fit)')
+      .in('slot_id', slots.map((x) => x.id)).order('created_at');
     if (fail(cq.error, 'טעינת קריאייטיבים')) return;
     creatives = cq.data;
   }
+  // Shared assignments: every place each one plays (playlist and slot).
+  const links = {};
+  const linkIds = [...new Set(creatives.map((c) => c.link_id).filter(Boolean))];
+  if (linkIds.length) {
+    const lq = await db.from('creatives').select('id,link_id,slot_id,slots(group_id,position,label,groups(name))').in('link_id', linkIds);
+    if (fail(lq.error, 'טעינת שיבוצים משותפים')) return;
+    for (const x of lq.data) (links[x.link_id] = links[x.link_id] || []).push(x);
+  }
+  const shared = (c) => (c.link_id && links[c.link_id] && links[c.link_id].length > 1 ? links[c.link_id] : null);
+  const placeName = (x) => (x.slots && x.slots.groups ? x.slots.groups.name : '?') + (x.slots && x.slots.label ? ' › ' + x.slots.label : '');
   const today = todayIL();
-  const target = sizeOf(group) || maxSize(screens);
-  const heavyVideo = (c) => c.kind === 'video' && needsCompression({ width: c.width, height: c.height, duration: c.duration, size: c.size_bytes }, target);
+  // the original's size, for the "another shape" warnings (the file played has the playlist's size)
+  const srcOf = (c) => c.media || c;
+  const adapted = (c) => isAdapted(c.variant, group);
+  const unadapted = sizeOf(group) ? creatives.filter((c) => c.media && !adapted(c)) : [];
 
   function creativeWarnings(c) {
     const w = [];
-    const note = fitNote(c, group);
-    if (distorted(c, group)) w.push(['warn', note + ' · ' + distortNote(c, group)]);
+    const note = fitNote(srcOf(c), group);
+    if (distorted(srcOf(c), group)) w.push(['warn', note + ' · ' + distortNote(srcOf(c), group)]);
     else if (note) w.push(['', note]);
     if (c.kind === 'video' && c.play_seconds && c.duration && Number(c.play_seconds) < c.duration - 0.2) w.push(['warn', 'הסרטון ייחתך אחרי ' + c.play_seconds + ' שנ\'']);
-    if (heavyVideo(c)) w.push(['bad', 'כבד מדי לנגן (' + dimsText(c.width, c.height) + ', ' + (bitrate(c.size_bytes, c.duration) / 1e6).toFixed(1) + ' Mbps) – ייתקע על המסך. לחץ "כיווץ"']);
+    if (sizeOf(group) && c.media && !adapted(c)) w.push(['bad', 'הקובץ לא מותאם ל-' + dimsText(group.width, group.height) + (c.kind === 'video' ? ' (סרטון לא מכווץ עלול להיתקע במסך)' : '') + '. לחץ "התאמה לרשימה"']);
     if (c.end_date && c.end_date < today) w.push(['', 'הסתיים']);
     else if (c.start_date && c.start_date > today) w.push(['', 'מתחיל ב-' + ilDate(c.start_date)]);
     return w;
@@ -601,9 +673,9 @@ async function groupPage(id) {
             <div class="row nowrap"><div class="name" title="${esc(c.name)}">${esc(c.name)}</div><span class="spacer"></span>
               <label class="switch sm" title="פעיל"><input type="checkbox" data-f="enabled" ${c.enabled ? 'checked' : ''}><span></span></label></div>
             <div class="meta">${c.kind === 'video' ? 'סרטון' : 'תמונה'} · ${dims(c.width, c.height)} · ${fmtSize(c.size_bytes)}</div>
+            ${shared(c) ? h`<button type="button" class="tag link-tag" data-a="link" title="${esc(shared(c).map(placeName).join('\n'))}">משותף ל-${new Set(shared(c).map((x) => x.slots && x.slots.group_id)).size} רשימות</button>` : ''}
             ${w.length ? h`<div class="tags">${w.map(([cls, t]) => h`<span class="tag ${cls}">${esc(t)}</span>`).join('')}</div>` : ''}
-            ${heavyVideo(c) ? '<button data-a="shrink" class="primary wide">כיווץ הסרטון</button>'
-              : c.kind === 'video' ? '<button data-a="shrink" class="wide" title="מקודד מחדש ל-25 פריימים לשנייה, באותה רזולוציה. לסרטון שנתקע או מגמגם במסך (למשל סרטון של 60 פריימים לשנייה)">כיווץ ל-25 פריימים</button>' : ''}
+            ${sizeOf(group) && c.media && !adapted(c) ? '<button data-a="adapt" class="primary wide">התאמה לרשימה</button>' : ''}
             <details><summary>זמנים ותאריכים</summary>
               <div class="fields">
                 <label>זמן ניגון (שניות)<input type="number" step="0.5" min="1" max="600" data-f="play_seconds" value="${c.play_seconds ?? ''}" placeholder="${playSecs({ ...c, play_seconds: null }, group)} (ברירת מחדל)"></label>
@@ -618,7 +690,7 @@ async function groupPage(id) {
       }).join('')}
         <div class="tile add">
           <label class="drop"><span class="plus">${ICON.upload}</span><span>העלאת תמונה או סרטון</span><span class="meta">נדרש: ${sizeOf(group) ? dims(group.width, group.height) : '?'} · אפשר לגרור לכאן</span>
-            <input type="file" accept="image/*,video/mp4,video/*" multiple hidden data-a="upload"></label>
+            <input type="file" accept="${ACCEPT}" multiple hidden data-a="upload"></label>
           <button data-a="frombank" class="wide">מהבנק</button>
         </div>
       </div>
@@ -643,6 +715,7 @@ async function groupPage(id) {
       <button id="editg">${ICON.gear}הגדרות</button>
     </div>
     ${sizeOf(group) ? '' : '<div class="card notice">לרשימה הזו עוד אין גודל מסך. קבע אותו ב"הגדרות", כדי שהתצוגות וההתאמה של הגרפיקות יהיו לפי המסך.</div>'}
+    ${unadapted.length ? h`<div class="card notice row"><span>${unadapted.length === 1 ? 'קובץ אחד לא מותאם' : unadapted.length + ' קבצים לא מותאמים'} לגודל הרשימה (${dims(group.width, group.height)}, ${FIT_SHORT[fitCss(group)]}). המסכים מנגנים אותם כמו שהם.</span><span class="spacer"></span><button class="primary" id="adaptall">התאמת הכל</button><span class="small muted" id="adaptprog"></span></div>` : ''}
     <div class="tabs"><button data-tab="content" class="${tab === 'content' ? 'on' : ''}">תוכן וסבב</button><button data-tab="screens" class="${tab === 'screens' ? 'on' : ''}">מסכים (${screens.length})</button></div>
 
     <div data-pane="content" ${tab === 'content' ? '' : 'hidden'}>
@@ -706,7 +779,8 @@ async function groupPage(id) {
   // ---- events
   $('#editg').onclick = async () => {
     const f = await formDialog('הגדרות רשימת ניגון', [...playlistFields(group),
-      { name: 'delete', label: 'למחיקת הרשימה, הסלוטים והמסכים שלה הקלד: מחק (הגרפיקות נשארות בבנק)', placeholder: '' }]);
+      { name: 'delete', label: 'למחיקת הרשימה, הסלוטים והמסכים שלה הקלד: מחק (הגרפיקות נשארות בבנק)', placeholder: '' }], 'שמירה',
+      'שינוי הגודל משנה גם את המסכים של הרשימה. אחרי שינוי גודל או התאמה, הקבצים יסומנו "לא מותאם" עד ש"התאמת הכל".');
     if (!f) return;
     if (f.delete === 'מחק') {
       const { error } = await db.from('groups').delete().eq('id', group.id);
@@ -723,18 +797,21 @@ async function groupPage(id) {
     if (!fail(error, 'הוספת סלוט')) route();
   };
 
+  // Every screen of a playlist has the playlist's size (PRD 4.1.2 ו): a screen of another size
+  // needs another playlist. The server enforces it too.
   const screenForm = async (title, s) => {
+    const fixed = sizeOf(group);
     const f = await formDialog(title, [
       { name: 'name', label: 'שם המסך', value: s.name || '', required: true },
       { name: 'vnnox_name', label: 'שם הנגן ב-Vnnox (לא חובה)', value: s.vnnox_name || '' },
-      { name: 'width', label: 'רוחב (פיקסלים)', type: 'number', value: s.width || group.width || '', min: 1, max: 20000 },
-      { name: 'height', label: 'גובה (פיקסלים)', type: 'number', value: s.height || group.height || '', min: 1, max: 20000 },
+      ...(fixed ? [] : [
+        { name: 'width', label: 'רוחב (פיקסלים)', type: 'number', value: s.width || '', min: 1, max: 20000 },
+        { name: 'height', label: 'גובה (פיקסלים)', type: 'number', value: s.height || '', min: 1, max: 20000 }]),
       ...(s.id ? [{ name: 'newkey', label: 'כתובת נגן חדשה (אם הכתובת דלפה)', type: 'select', value: 'no', options: [['no', 'להשאיר'], ['yes', 'ליצור כתובת חדשה (צריך לעדכן ב-Vnnox)']] }] : []),
-    ]);
+    ], 'שמירה', fixed ? 'גודל המסך: ' + dims(group.width, group.height) + ', כמו הרשימה. למסך בגודל אחר צריך רשימה אחרת.' : '');
     if (!f) return null;
-    const row = { name: f.name, vnnox_name: f.vnnox_name || null, width: +f.width || null, height: +f.height || null };
-    if (sizeOf(group) && row.width && row.height && !sameSize(row, group)
-      && !(await confirmBox(`שים לב: המסך בגודל ${dimsText(row.width, row.height)}, והרשימה בגודל ${dimsText(group.width, group.height)}. כל המסכים ברשימה צריכים להיות באותו גודל. לשמור בכל זאת?`))) return null;
+    const row = { name: f.name, vnnox_name: f.vnnox_name || null,
+      width: fixed ? group.width : +f.width || null, height: fixed ? group.height : +f.height || null };
     if (f.newkey === 'yes') row.player_key = uuid().replace(/-/g, '');
     return row;
   };
@@ -778,53 +855,40 @@ async function groupPage(id) {
       const c = creatives.find((x) => x.id === row.dataset.cr);
       $$('[data-f]', row).forEach((inp) => {
         inp.onchange = async () => {
+          const k = inp.dataset.f;
           let v = inp.type === 'checkbox' ? inp.checked : inp.value;
           if (inp.type === 'date') v = v || null;
-          if (inp.dataset.f === 'weight') v = Math.max(1, Math.min(100, parseInt(v, 10) || 1));
-          if (inp.dataset.f === 'play_seconds') v = v === '' ? null : Math.max(1, Math.min(600, Math.round(parseFloat(v) * 10) / 10 || 10));
-          const upd = { [inp.dataset.f]: v };
-          const sd = inp.dataset.f === 'start_date' ? v : c.start_date, ed = inp.dataset.f === 'end_date' ? v : c.end_date;
-          if (sd && ed && ed < sd) { toast('תאריך הסיום לפני תאריך ההתחלה'); inp.value = c[inp.dataset.f] || ''; return; }
-          const { error } = await db.from('creatives').update(upd).eq('id', c.id);
-          if (!fail(error, 'שמירה')) { toast('נשמר. המסכים יתעדכנו תוך כ-2 דקות'); route(); }
+          if (k === 'weight') v = Math.max(1, Math.min(100, parseInt(v, 10) || 1));
+          if (k === 'play_seconds') v = v === '' ? null : Math.max(1, Math.min(600, Math.round(parseFloat(v) * 10) / 10 || 10));
+          const back = () => { if (inp.type === 'checkbox') inp.checked = c[k]; else inp.value = c[k] ?? ''; };
+          const sd = k === 'start_date' ? v : c.start_date, ed = k === 'end_date' ? v : c.end_date;
+          if (sd && ed && ed < sd) { toast('תאריך הסיום לפני תאריך ההתחלה'); back(); return; }
+          // a shared assignment: dates, play time and weight change in all its playlists
+          const sh = shared(c);
+          if (sh && ['start_date', 'end_date', 'play_seconds', 'weight'].includes(k)
+            && !(await confirmBox(`השינוי יחול על ${sh.length} המקומות של השיבוץ המשותף:\n${sh.map((x) => '• ' + placeName(x)).join('\n')}\n\nלהמשיך?`))) { back(); return; }
+          const { error } = await db.from('creatives').update({ [k]: v }).eq('id', c.id);
+          if (!fail(error, 'שמירה')) { toast((sh && k !== 'enabled' ? `נשמר ב-${sh.length} מקומות` : 'נשמר') + '. המסכים יתעדכנו תוך כ-2 דקות'); route(); }
         };
       });
-      const shrink = $('[data-a=shrink]', row);
-      if (shrink) shrink.onclick = async () => {
+      const adapt = $('[data-a=adapt]', row);
+      if (adapt) adapt.onclick = async () => {
         const prog = $('[data-progress]', el);
-        shrink.disabled = true;
+        adapt.disabled = true;
         try {
-          prog.textContent = 'מוריד את הסרטון...';
-          const res = await fetch(mediaUrl(c.file_path));
-          if (!res.ok) throw new Error('הורדה נכשלה ' + res.status);
-          const orig = new File([await res.blob()], c.name + '.mp4', { type: 'video/mp4' });
-          const out = await compressVideo(orig, { width: c.width, height: c.height, duration: c.duration }, target, (t) => { prog.textContent = t; });
-          const info = await probeVideo(out);
-          const path = `bank/${uuid()}.mp4`;
-          prog.textContent = 'מעלה (' + fmtSize(out.size) + ')';
-          let { error } = await db.storage.from('media').upload(path, out, { contentType: 'video/mp4', upsert: false, cacheControl: '31536000' });
-          if (error) throw error;
-          const upd = { file_path: path, width: info.width, height: info.height, duration: info.duration, size_bytes: out.size };
-          // The bank file changes, so every slot that uses it gets the smaller video.
-          ({ error } = c.media_id ? await db.from('media').update(upd).eq('id', c.media_id) : await db.from('creatives').update(upd).eq('id', c.id));
-          if (error) throw error;
-          await db.storage.from('media').remove([c.file_path]);
-          toast(`הסרטון כווץ מ-${fmtSize(c.size_bytes)} ל-${fmtSize(out.size)}. המסכים יתעדכנו תוך כ-2 דקות`, 5000);
+          await adaptCreative(c, group, (t) => { prog.textContent = t; });
+          toast('הקובץ הותאם לרשימה. המסכים יתעדכנו תוך כ-2 דקות', 4000);
           route();
-        } catch (e) { fail(e, 'כיווץ'); shrink.disabled = false; prog.textContent = ''; }
+        } catch (e) { fail(e, 'התאמה'); adapt.disabled = false; prog.textContent = ''; }
       };
-      $('[data-a=delcr]', row).onclick = () => removeEverywhere(c);
-      // trash in the corner: removes the graphic from this slot only (the file stays in the bank)
-      $('[data-a=trash]', row).onclick = async () => {
-        if (!(await confirmBox(`להסיר את "${c.name}" מהסלוט הזה?\nהקובץ נשאר בבנק. המסכים יתעדכנו תוך כ-2 דקות.`))) return;
-        const { error } = await db.from('creatives').delete().eq('id', c.id);
-        if (!fail(error, 'הסרה')) { toast('הוסר מהסלוט. המסכים יתעדכנו תוך כ-2 דקות'); route(); }
-      };
+      const lk = $('[data-a=link]', row);
+      if (lk) lk.onclick = () => sharedDialog(c, shared(c), placeName);
+      $('[data-a=delcr]', row).onclick = () => removeCreative(c, shared(c), placeName, screens);
+      $('[data-a=trash]', row).onclick = () => removeCreative(c, shared(c), placeName, screens);
     });
-    // upload (button or drag and drop), or pick from the bank
+    // upload (button or drag and drop), or pick from the bank: to this playlist and slot alone
+    // (several playlists at once are assigned from the bank page)
     const input = $('[data-a=upload]', el), drop = $('.drop', el), prog = $('[data-progress]', el);
-    // Upload: the dialog starts with this playlist and slot, and you can tick more playlists.
-    // Dates and play time are set once and go to every playlist chosen.
     const doUpload = async (files) => {
       files = Array.from(files || []);
       if (!files.length) return;
@@ -838,9 +902,23 @@ async function groupPage(id) {
     drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('hover'); doUpload(e.dataTransfer.files); };
     $('[data-a=frombank]', el).onclick = async () => {
       const picked = await bankPicker(group);
-      if (picked) await assignFromBank(picked, { groupId: group.id, slotId: s.id });
+      if (picked) await assignFromBank(picked, (t) => { prog.textContent = t; }, { groupId: group.id, slotId: s.id });
     };
   });
+
+  if ($('#adaptall')) $('#adaptall').onclick = async () => {
+    const b = $('#adaptall'), prog = $('#adaptprog');
+    b.disabled = true;
+    let ok = 0;
+    const errors = [];
+    for (const c of unadapted) {
+      try { await adaptCreative(c, group, (t) => { prog.textContent = (ok + errors.length + 1) + '/' + unadapted.length + ' · ' + t; }); ok++; } catch (e) { errors.push(c.name + ': ' + ((e && e.message) || e)); }
+    }
+    prog.textContent = '';
+    if (errors.length) fail(new Error(errors.slice(0, 3).join(' · ')), errors.length + ' קבצים לא הותאמו');
+    else toast(`הותאמו ${ok} קבצים. המסכים יתעדכנו תוך כ-2 דקות`, 4000);
+    route();
+  };
 
   $$('[data-screen]').forEach((tr) => {
     const s = screens.find((x) => x.id === tr.dataset.screen);
@@ -856,64 +934,73 @@ async function groupPage(id) {
       if (!fail(error, 'שמירה')) route();
     };
     $('[data-a=delscreen]', tr).onclick = async () => {
-      if (!(await confirmBox(`למחוק את המסך "${s.name}"? הנגן יפסיק לקבל תוכן.`))) return;
+      if (!(await confirmBox(`למחוק את המסך "${s.name}"? הנגן יפסיק לקבל תוכן, וכל ההיסטוריה שלו (הוכחת שידור, סיכומים יומיים ונפילות) תימחק.`))) return;
       const { error } = await db.from('screens').delete().eq('id', s.id);
       if (!fail(error, 'מחיקה')) route();
     };
   });
 }
 
-// Remove a graphic from a slot: shows every playlist, slot and screen where the same graphic
-// plays, and removes it from all of them (default) or only from this slot. The file stays in
-// the bank; deleting it for good is done in the bank.
-async function removeEverywhere(c) {
-  let placements = [{ id: c.id, slot_id: c.slot_id }];
-  if (c.media_id) {
-    const cq = await db.from('creatives').select('id,slot_id,name').eq('media_id', c.media_id);
-    if (fail(cq.error, 'טעינה')) return;
-    placements = cq.data;
-  }
-  const slotIds = [...new Set(placements.map((p) => p.slot_id).filter(Boolean))];
-  const sq = await db.from('slots').select('id,group_id,position,label').in('id', slotIds.length ? slotIds : [c.slot_id]);
-  if (fail(sq.error, 'טעינה')) return;
-  const groupIds = [...new Set(sq.data.map((x) => x.group_id))];
-  const [gq, scq, allSlots] = await Promise.all([
-    db.from('groups').select('id,name').in('id', groupIds),
-    db.from('screens').select('id,group_id,name,last_seen').in('group_id', groupIds).order('name'),
-    db.from('slots').select('id,group_id,position').in('group_id', groupIds).order('position'),
-  ]);
-  if (fail(gq.error || scq.error || allSlots.error, 'טעינה')) return;
-  const slotNo = (sl) => allSlots.data.filter((x) => x.group_id === sl.group_id).findIndex((x) => x.id === sl.id) + 1;
-  const rows = placements.map((p) => {
-    const sl = sq.data.find((x) => x.id === p.slot_id) || {};
-    const g = gq.data.find((x) => x.id === sl.group_id) || {};
-    return { id: p.id, here: p.id === c.id, group: g.name || '', slot: 'סלוט ' + slotNo(sl) + (sl.label ? ': ' + sl.label : ''),
-      screens: scq.data.filter((x) => x.group_id === sl.group_id).map((x) => x.name),
-      offline: offlineScreens(scq.data.filter((x) => x.group_id === sl.group_id)) };
-  }).sort((a, b) => b.here - a.here || a.group.localeCompare(b.group));
-  const many = rows.length > 1;
-  const inner = h`<form method="dialog"><h2 style="margin:0">הסרת "${esc(c.name)}"</h2>
-    <div class="small muted">${many ? `הגרפיקה הזו מתנגנת ב-${rows.length} מקומות. היא תרד מהמסכים האלה תוך כ-2 דקות. הקובץ נשאר בבנק.` : 'הגרפיקה תרד מהמסכים של הרשימה הזו תוך כ-2 דקות. הקובץ נשאר בבנק.'}</div>
-    <div class="dlist">${rows.map((r) => h`<label class="drow"><input type="checkbox" data-id="${r.id}" checked>
-      <span><b>${esc(r.group)}</b> › ${esc(r.slot)}${r.here ? ' <span class="tag">כאן</span>' : ''}
-      <span class="meta" style="display:block">${r.screens.length ? 'מסכים: ' + esc(r.screens.join(', ')) : 'אין מסכים ברשימה'}</span>
-      ${r.offline.length ? h`<span class="tag warn offline">${esc(r.offline.map(offlineText).join(', '))}</span>` : ''}</span></label>`).join('')}</div>
-    ${rows.some((r) => r.offline.length) ? h`<div class="small warn-text"><b>שים לב:</b> ${OFFLINE_WARN}.</div>` : ''}
-    <div class="row"><button class="primary danger-bg" value="ok" data-go>הסרה</button><button value="cancel" formnovalidate>ביטול</button></div></form>`;
-  const ids = await openDialog(inner, (d, done) => {
-    const count = () => { const n = $$('[data-id]:checked', d).length; $('[data-go]', d).textContent = n === rows.length && many ? 'הסרה מכל ' + n + ' המקומות' : 'הסרה (' + n + ')'; $('[data-go]', d).disabled = !n; };
-    $$('[data-id]', d).forEach((cb) => { cb.onchange = count; });
-    count();
-    $('form', d).onsubmit = (e) => {
-      if (e.submitter && e.submitter.value !== 'ok') return;
-      e.preventDefault();
-      done($$('[data-id]:checked', d).map((cb) => cb.dataset.id));
-    };
+// Makes (or finds) the file for this creative's playlist and points the creative at it.
+async function adaptCreative(c, group, onStep) {
+  const v = await ensureVariant(c.media, group, onStep);
+  const { error } = await db.from('creatives').update({ variant_id: v.id }).eq('id', c.id);
+  if (error) throw error;
+}
+
+// A shared assignment: where it plays, and unlinking (PRD 4.1.2 א). "נתק את הרשימה הזו" makes
+// this creative independent; "בטל את השיתוף" makes all of them independent. Settings stay.
+async function sharedDialog(c, places, placeName) {
+  const inner = h`<form method="dialog"><h2 style="margin:0">שיבוץ משותף: ${esc(c.name)}</h2>
+    <div class="small muted">שינוי תאריכים, זמן ניגון או משקל, והסרה, חלים על כל המקומות האלה.</div>
+    <div class="dlist">${places.map((x) => h`<div class="drow"><span>${esc(placeName(x))}${x.id === c.id ? ' <span class="tag">כאן</span>' : ''}</span></div>`).join('')}</div>
+    <div class="row"><button value="this">נתק את הרשימה הזו</button><button value="all">בטל את השיתוף</button><button value="cancel" formnovalidate>סגירה</button></div></form>`;
+  const act = await openDialog(inner, (d, done) => {
+    $('form', d).onsubmit = (e) => { e.preventDefault(); done(e.submitter ? e.submitter.value : null); };
   }, 'wide');
-  if (!ids || !ids.length) return;
-  const { error } = await db.from('creatives').delete().in('id', ids);
-  const left = rows.filter((r) => ids.includes(r.id)).reduce((n, r) => n + r.offline.length, 0);
-  if (!fail(error, 'הסרה')) { toast(`הוסר מ-${ids.length} מקומות. המסכים המחוברים יתעדכנו תוך כ-2 דקות${left ? `. ${left} מסכים ללא תקשורת יתעדכנו כשיחזרו לרשת` : ''}`, left ? 7000 : 4000); route(); }
+  if (act !== 'this' && act !== 'all') return;
+  let error;
+  if (act === 'all') ({ error } = await db.from('creatives').update({ link_id: null }).eq('link_id', c.link_id));
+  else {
+    ({ error } = await db.from('creatives').update({ link_id: null }).eq('id', c.id));
+    const rest = places.filter((x) => x.id !== c.id);
+    if (!error && rest.length === 1) ({ error } = await db.from('creatives').update({ link_id: null }).eq('id', rest[0].id)); // one left alone is independent
+  }
+  if (!fail(error, 'ניתוק')) { toast(act === 'all' ? 'השיתוף בוטל. כל רשימה מנוהלת לבד' : 'הרשימה נותקה מהשיתוף'); route(); }
+}
+
+// Take a creative off (PRD 4.1.2 א). Independent: from this slot only. Shared: from every place
+// of the shared assignment, listed with their screens (to keep it somewhere, unlink first).
+// Screens with no connection keep playing it until they are back online. The file stays in the
+// bank; deleting it for good is done in the bank.
+async function removeCreative(c, places, placeName, screensHere) {
+  let rows;
+  if (places) {
+    const groupIds = [...new Set(places.map((x) => x.slots && x.slots.group_id).filter(Boolean))];
+    const scq = await db.from('screens').select('id,group_id,name,last_seen').in('group_id', groupIds).order('name');
+    if (fail(scq.error, 'טעינה')) return;
+    rows = places.map((x) => {
+      const scr = scq.data.filter((s) => s.group_id === (x.slots && x.slots.group_id));
+      return { id: x.id, here: x.id === c.id, place: placeName(x), screens: scr.map((s) => s.name), offline: offlineScreens(scr) };
+    }).sort((a, b) => b.here - a.here || a.place.localeCompare(b.place));
+  } else {
+    rows = [{ id: c.id, here: true, place: '', screens: screensHere.map((s) => s.name), offline: offlineScreens(screensHere) }];
+  }
+  const offN = rows.reduce((n, r) => n + r.offline.length, 0);
+  const inner = h`<form method="dialog"><h2 style="margin:0">הסרת "${esc(c.name)}"</h2>
+    <div class="small muted">${places ? `זה שיבוץ משותף: הגרפיקה תרד מכל ${rows.length} המקומות האלה, מהמסכים המחוברים תוך כ-2 דקות. כדי להשאיר אותה באחד מהם, קודם נתק אותו מהשיתוף. הקובץ נשאר בבנק.` : 'הגרפיקה תרד מהסלוט הזה, מהמסכים המחוברים תוך כ-2 דקות. רשימות אחרות לא משתנות. הקובץ נשאר בבנק.'}</div>
+    ${places ? h`<div class="dlist">${rows.map((r) => h`<div class="drow"><span><b>${esc(r.place)}</b>${r.here ? ' <span class="tag">כאן</span>' : ''}
+      <span class="meta" style="display:block">${r.screens.length ? 'מסכים: ' + esc(r.screens.join(', ')) : 'אין מסכים ברשימה'}</span>
+      ${r.offline.length ? h`<span class="tag warn offline">${esc(r.offline.map(offlineText).join(', '))}</span>` : ''}</span></div>`).join('')}</div>`
+      : rows[0].offline.length ? h`<div class="tag warn offline">${esc(rows[0].offline.map(offlineText).join(', '))}</div>` : ''}
+    ${offN ? h`<div class="small warn-text"><b>שים לב:</b> ${OFFLINE_WARN}.</div>` : ''}
+    <div class="row"><button class="primary danger-bg" value="ok">${places ? 'הסרה מכל ' + rows.length + ' המקומות' : 'הסרה מהסלוט'}</button><button value="cancel" formnovalidate>ביטול</button></div></form>`;
+  const ok = await openDialog(inner, (d, done) => {
+    $('form', d).onsubmit = (e) => { e.preventDefault(); done(e.submitter && e.submitter.value === 'ok'); };
+  }, 'wide');
+  if (!ok) return;
+  const { error } = await db.from('creatives').delete().in('id', rows.map((r) => r.id));
+  if (!fail(error, 'הסרה')) { toast(`הוסר${places ? ` מ-${rows.length} מקומות` : ' מהסלוט'}. המסכים המחוברים יתעדכנו תוך כ-2 דקות${offN ? `. ${offN} מסכים ללא תקשורת יתעדכנו כשיחזרו לרשת` : ''}`, offN ? 7000 : 4000); route(); }
 }
 
 // ------------------------------------------------------------------ graphics bank
@@ -940,11 +1027,12 @@ async function bankPage() {
   const sizes = [...new Set(media.filter((m) => m.width).map((m) => m.width + 'x' + m.height))].sort();
   const selected = new Set();
   const F = bankFilter;
+  const bstep = (t) => { const el = $('#bprog'); if (el) el.textContent = t; };
 
   app.innerHTML = h`<div class="hero"><div><h1>בנק גרפיקות</h1>
-      <div class="muted small">כל קובץ שעלה למערכת נמצא כאן פעם אחת, גם אם הוא משובץ בכמה סלוטים. משבצים מכאן בלי להעלות שוב.</div></div>
+      <div class="muted small">כל קובץ שעלה למערכת נמצא כאן פעם אחת, גם אם הוא משובץ בכמה סלוטים. משבצים מכאן בלי להעלות שוב. שיבוץ מכאן ליותר מרשימה אחת הוא שיבוץ משותף.</div></div>
       <span class="spacer"></span>
-      <label class="btn primary">${ICON.upload}העלאה ושיבוץ לכמה רשימות<input type="file" accept="image/*,video/mp4,video/*" multiple hidden id="bup"></label></div>
+      <label class="btn primary">${ICON.upload}העלאה ושיבוץ לכמה רשימות<input type="file" accept="${ACCEPT}" multiple hidden id="bup"></label></div>
     <div class="progress small" id="bprog"></div>
     <div class="card toolbar">
       <input type="search" id="fq" placeholder="חיפוש לפי שם, למשל ברוסטר" value="${esc(F.q)}">
@@ -975,10 +1063,10 @@ async function bankPage() {
     $('#selbar').innerHTML = h`<span class="small muted">${list.length} מתוך ${media.length} גרפיקות</span>
       ${list.length ? h`<button id="selall" class="link">בחירת כל ${list.length} התוצאות</button>` : ''}
       ${selected.size ? h`<b class="small">נבחרו ${selected.size}</b><button id="selnone" class="link">ביטול בחירה</button>
-        <span class="spacer"></span><button class="primary" id="assign">שבץ למסכים</button><button class="danger" id="delsel">מחיקה...</button>` : ''}`;
+        <span class="spacer"></span><button class="primary" id="assign">שבץ לכמה רשימות</button><button class="danger" id="delsel">מחיקה...</button>` : ''}`;
     if ($('#selall')) $('#selall').onclick = () => { list.forEach((m) => selected.add(m.id)); draw(); };
     if ($('#selnone')) $('#selnone').onclick = () => { selected.clear(); draw(); };
-    if ($('#assign')) $('#assign').onclick = () => assignFromBank(media.filter((m) => selected.has(m.id)));
+    if ($('#assign')) $('#assign').onclick = () => assignFromBank(media.filter((m) => selected.has(m.id)), bstep);
     if ($('#delsel')) $('#delsel').onclick = () => deleteMedia(media.filter((m) => selected.has(m.id)), uses);
   };
 
@@ -997,14 +1085,14 @@ async function bankPage() {
         </div></article>`;
     }).join('') || (media.length
       ? '<div class="empty"><b>לא נמצאו גרפיקות</b><br><button type="button" data-clear>ניקוי הסינון</button></div>'
-      : '<div class="empty"><b>עוד לא הועלו גרפיקות</b><br><label class="btn primary">העלאה<input type="file" accept="image/*,video/mp4,video/*" multiple hidden data-up></label></div>');
+      : '<div class="empty"><b>עוד לא הועלו גרפיקות</b><br><label class="btn primary">העלאה<input type="file" accept="' + ACCEPT + '" multiple hidden data-up></label></div>');
     drawBar(list);
     if ($('[data-clear]')) $('[data-clear]').onclick = () => $('#fclear').click();
     if ($('[data-up]')) $('[data-up]').onchange = (e) => $('#bup').onchange(e);
     $$('[data-m]').forEach((el) => {
       const m = media.find((x) => x.id === el.dataset.m);
       $('[data-sel]', el).onchange = (e) => { e.target.checked ? selected.add(m.id) : selected.delete(m.id); el.classList.toggle('sel', e.target.checked); drawBar(list); };
-      $('[data-a=assign]', el).onclick = () => assignFromBank([m]);
+      $('[data-a=assign]', el).onclick = () => assignFromBank([m], bstep);
       $('[data-a=del]', el).onclick = () => deleteMedia([m], uses);
       $('[data-a=rename]', el).onclick = async () => {
         const f = await formDialog('שינוי שם בבנק', [{ name: 'name', label: 'שם', value: m.name, required: true }], 'שמירה', 'השם בסלוטים שכבר משובצים לא משתנה.');
@@ -1026,15 +1114,27 @@ async function bankPage() {
   draw();
 }
 
-async function assignFromBank(items, preset = null) {
+// Assign bank graphics: a file is made for each playlist size (when it is not there yet), then
+// the creatives. only: {groupId, slotId} = from a slot, to that playlist alone; otherwise 2 or
+// more playlists make a shared assignment. A graphic whose file can't be made is not assigned.
+async function assignFromBank(items, onStep, only = null) {
   if (!items.length) return;
-  const res = await assignDialog(items, 'שיבוץ למסכים', { preset });
+  const res = await assignDialog(items, only ? 'הוספה מהבנק' : 'שיבוץ לכמה רשימות', { only });
   if (!res) return;
-  try {
-    const n = await applyAssign(items, res);
-    toast(`נוספו ${n} קריאייטיבים ב-${res.targets.length} רשימות ניגון. המסכים יתעדכנו תוך כ-2 דקות`, 4000);
-    route();
-  } catch (e) { fail(e, 'שיבוץ'); }
+  const groups = res.targets.map((t) => t.group);
+  let n = 0;
+  const errors = [];
+  const label = items.length === 1 ? items[0].name : '';
+  for (const m of items) {
+    try {
+      const variants = await variantsFor([m], groups, onStep);
+      n += await applyAssign([m], res, variants, { shared: !only, label });
+    } catch (e) { errors.push(m.name + ': ' + ((e && e.message) || e)); }
+  }
+  onStep('');
+  if (errors.length) fail(new Error(errors.slice(0, 3).join(' · ') + (errors.length > 3 ? '...' : '')), errors.length + ' גרפיקות לא שובצו');
+  if (n) toast(`נוספו ${n} קריאייטיבים ב-${res.targets.length} רשימות ניגון${!only && res.targets.length > 1 ? ' (שיבוץ משותף)' : ''}. המסכים יתעדכנו תוך כ-2 דקות`, 4000);
+  if (n || errors.length) route();
 }
 
 // Delete from the bank, for good: first a list to confirm (graphics in use start unticked when
@@ -1087,9 +1187,12 @@ async function deleteMedia(items, uses) {
   try {
     for (let i = 0; i < chosen.length; i += 100) {
       const part = chosen.slice(i, i + 100);
+      // the files made for each playlist size go too (their rows go with the graphic)
+      const vq = await db.from('media_variants').select('file_path,poster_path').in('media_id', part.map((m) => m.id));
+      if (vq.error) throw vq.error;
       const { error } = await db.from('media').delete().in('id', part.map((m) => m.id));
       if (error) throw error;
-      const paths = part.flatMap((m) => [m.file_path, m.poster_path].filter(Boolean));
+      const paths = [...new Set([...part, ...vq.data].flatMap((m) => [m.file_path, m.poster_path].filter(Boolean)))];
       const rm = await db.storage.from('media').remove(paths);
       if (rm.error) console.warn('storage remove', rm.error);
     }

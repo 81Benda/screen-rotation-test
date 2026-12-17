@@ -245,7 +245,7 @@ async function probeFile(file) {
 }
 
 // Puts one file in the bank (storage + media row) and returns the media row.
-// Heavy videos are shrunk first, to the target screen size.
+// Heavy videos are re-encoded first, to a smaller file at the same resolution.
 async function storeMedia(file, info, target, onStep) {
   const isVideo = info.isVideo;
   const name = baseName(file.name);

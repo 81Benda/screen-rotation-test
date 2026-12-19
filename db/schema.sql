@@ -137,6 +137,7 @@ begin
             'start', c.start_date,
             'end', c.end_date,
             'weight', c.weight,
+            'exclusive', c.exclusive,  -- v7: plays alone in its slot on its dates
             'seconds', greatest(1, coalesce(c.play_seconds,
                          case when c.kind = 'video' and c.duration > 0 then c.duration else g.slot_seconds end))
           ) order by c.created_at, c.id)
@@ -576,20 +577,21 @@ end $$;
 
 -- Shared assignment: a change of dates, play time or weight in one playlist goes to all of them.
 -- (Enabled and removal stay per creative; the admin pages remove all of a shared one together.)
+alter table public.creatives add column if not exists exclusive boolean not null default false; -- v7, see below
 create or replace function public.creatives_sync_link()
 returns trigger language plpgsql set search_path = public as $$
 begin
   if new.link_id is not null and pg_trigger_depth() = 1
-     and (new.start_date, new.end_date, new.play_seconds, new.weight)
-         is distinct from (old.start_date, old.end_date, old.play_seconds, old.weight) then
+     and (new.start_date, new.end_date, new.play_seconds, new.weight, new.exclusive)
+         is distinct from (old.start_date, old.end_date, old.play_seconds, old.weight, old.exclusive) then
     update public.creatives set start_date = new.start_date, end_date = new.end_date,
-      play_seconds = new.play_seconds, weight = new.weight
+      play_seconds = new.play_seconds, weight = new.weight, exclusive = new.exclusive
     where link_id = new.link_id and id <> new.id;
   end if;
   return null;
 end $$;
 drop trigger if exists creatives_sync_link on public.creatives;
-create trigger creatives_sync_link after update of start_date, end_date, play_seconds, weight on public.creatives
+create trigger creatives_sync_link after update of start_date, end_date, play_seconds, weight, exclusive on public.creatives
 for each row execute function public.creatives_sync_link();
 
 -- A screen has its playlist's size. A screen of another size can't be added to a playlist or
@@ -628,3 +630,107 @@ end $$;
 drop trigger if exists groups_resize_screens on public.groups;
 create trigger groups_resize_screens after update of width, height on public.groups
 for each row execute function public.groups_resize_screens();
+
+-- =====================================================================================
+-- v7 (PRD V0.17): exclusive creatives, screen status from the Vnnox API, WhatsApp sending.
+-- =====================================================================================
+
+-- A creative marked exclusive ("בלעדי") plays alone in its slot on its dates; the rest of the
+-- slot comes back when they are over. It needs an end date, so it can't take a slot for good.
+alter table public.creatives add column if not exists exclusive boolean not null default false;
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'creatives_exclusive_end') then
+    alter table public.creatives add constraint creatives_exclusive_end check (not exclusive or end_date is not null);
+  end if;
+end $$;
+
+-- Screen status from the Vnnox OpenAPI (Edge Function vnnox-status), by the player's serial
+-- number as Vnnox shows it. A screen with no vnnox_sn keeps using our player's heartbeat.
+alter table public.screens add column if not exists vnnox_sn text;
+alter table public.screens add column if not exists vnnox_online boolean;          -- last answer from Vnnox
+alter table public.screens add column if not exists vnnox_last_online timestamptz; -- when Vnnox last saw it online
+alter table public.screens add column if not exists vnnox_checked_at timestamptz;  -- when we last asked Vnnox
+create unique index if not exists screens_vnnox_sn_idx on public.screens(vnnox_sn) where vnnox_sn is not null;
+
+-- When the screen was last known to be connected: from Vnnox when we have its answer,
+-- otherwise from our player's heartbeat.
+create or replace function public.screen_last_ok(s public.screens)
+returns timestamptz language sql stable as $$
+  select case
+    when s.vnnox_checked_at is not null and s.vnnox_online then s.vnnox_checked_at
+    when s.vnnox_checked_at is not null then coalesce(s.vnnox_last_online, s.last_seen)
+    else s.last_seen end;
+$$;
+
+-- Outages use the same rule (replaces the v5 version above).
+create or replace function public.check_outages()
+returns int
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  hrs numeric;
+  n int;
+begin
+  select offline_hours into hrs from public.alert_settings where id = 1;
+  update public.screen_outages o set closed_at = now()
+  from public.screens s
+  where o.screen_id = s.id and o.closed_at is null and public.screen_last_ok(s) > o.since;
+  insert into public.screen_outages (screen_id, since)
+  select s.id, public.screen_last_ok(s) from public.screens s
+  where public.screen_last_ok(s) is not null
+    and public.screen_last_ok(s) < now() - make_interval(secs => (coalesce(hrs, 3) * 3600)::double precision)
+    and not exists (select 1 from public.screen_outages o where o.screen_id = s.id and o.closed_at is null)
+  on conflict do nothing;
+  get diagnostics n = row_count;
+  return n;
+end $$;
+revoke all on function public.check_outages() from public, anon, authenticated;
+
+-- WhatsApp Business (Meta Cloud API) needs a message template approved by Meta for a message
+-- the business starts. Its body has 3 variables: {{1}} screen, {{2}} playlist, {{3}} since when.
+alter table public.alert_settings add column if not exists whatsapp_template text;
+alter table public.alert_settings add column if not exists whatsapp_lang text not null default 'he';
+
+create or replace function public.save_whatsapp_template(p_template text, p_lang text)
+returns public.alert_settings
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare r public.alert_settings;
+begin
+  if not public.is_admin() then
+    raise exception 'permission denied: only a system admin can change alert settings' using errcode = '42501';
+  end if;
+  if nullif(trim(p_template), '') is not null and trim(p_template) !~ '^[a-z0-9_]{1,512}$' then
+    raise exception 'template name: lowercase letters, digits and _ only, as in WhatsApp Manager' using errcode = '22023';
+  end if;
+  update public.alert_settings set
+    whatsapp_template = nullif(trim(p_template), ''),
+    whatsapp_lang = coalesce(nullif(trim(p_lang), ''), 'he'),
+    updated_at = now()
+  where id = 1
+  returning * into r;
+  return r;
+end $$;
+revoke all on function public.save_whatsapp_template(text, text) from public, anon;
+grant execute on function public.save_whatsapp_template(text, text) to authenticated;
+
+-- Every WhatsApp message the system sent, or tried to (Edge Function whatsapp-send).
+create table if not exists public.whatsapp_log (
+  id bigserial primary key,
+  sent_at timestamptz not null default now(),
+  screen_id uuid references public.screens(id) on delete cascade,
+  to_number text not null,
+  ok boolean not null,
+  error text,
+  sent_by uuid
+);
+create index if not exists whatsapp_log_screen_idx on public.whatsapp_log(screen_id, sent_at desc);
+alter table public.whatsapp_log enable row level security;
+drop policy if exists admin_read on public.whatsapp_log;
+create policy admin_read on public.whatsapp_log for select to authenticated using (public.is_admin());
+revoke insert, update, delete on public.whatsapp_log from anon, authenticated;

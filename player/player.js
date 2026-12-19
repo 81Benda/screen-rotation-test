@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.12';
+  var VERSION = 'p1.13';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -348,6 +348,7 @@
         if (c.end && c.end < day) continue;
         list.push(c);
       }
+      list = exclusiveOnly(list);
       if (list.length) act.push({ slot: s, list: list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
     }
     var cyc = { act: act, P: 1, D: 0, starts: [0] };
@@ -360,6 +361,14 @@
     }
     actMemoKey = key; actMemo = cyc;
     return cyc;
+  }
+
+  // A creative marked "exclusive" (בלעדי) plays alone in its slot on its dates; when its dates
+  // are over the slot goes back to its usual rotation. Several exclusive ones rotate together.
+  function exclusiveOnly(list) {
+    var ex = [], i;
+    for (i = 0; i < list.length; i++) if (list[i].exclusive) ex.push(list[i]);
+    return ex.length ? ex : list;
   }
 
   // Smooth weighted round robin: weights 2:1 give A,B,A,A,B,A... spread out, not in blocks.

@@ -364,3 +364,6 @@ form.card > .small.muted{margin-top:-8px}
 form.card .bad:empty{display:none}
 .tag.link-tag{border:1px solid var(--accent-line);background:var(--accent-soft);color:var(--accent);cursor:pointer;font:inherit;font-size:12px}
 .tag.link-tag:hover{filter:brightness(.97)}
+/* exclusive creative checkbox in the creative fields (PRD V0.17) */
+.fields label.check{flex-direction:row;align-items:center;gap:8px;grid-column:1/-1}
+.fields label.check input{width:auto}

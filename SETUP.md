@@ -65,6 +65,42 @@
 - **מחיקת מסך** מוחקת את כל ההיסטוריה שלו.
 - **"מצב מסכים":** אין יותר עמודת "חורים". הנגן p1.12 לא שומר ולא שולח רשומה לכל הצגה.
 
+### עדכון לגרסה 7 (מצב מ-Vnnox, וואטסאפ, תוכן בלעדי, PRD V0.17)
+
+1. מריצים שוב את כל `db/schema.sql` ב-SQL Editor. הקובץ רק מוסיף.
+2. מעלים את שתי פונקציות השרת החדשות (מתיקיית הפרויקט, עם Supabase CLI):
+   ```bash
+   supabase functions deploy vnnox-status
+   ```
+   ```bash
+   supabase functions deploy whatsapp-send
+   ```
+3. ב-Supabase: **Edge Functions** > **Secrets**, מוסיפים:
+   - `VNNOX_APP_KEY`, `VNNOX_APP_SECRET`: מ-VNNOX, בחשבון הארגון (Open Platform / ניהול אפליקציות).
+   - `VNNOX_HOST`: כתובת ה-OpenAPI של האזור של החשבון, בלי https (למשל `open-eu.vnnox.com` או `open-us.vnnox.com`).
+   - `WHATSAPP_TOKEN`: מפתח קבוע של משתמש מערכת ב-Meta Business, עם הרשאת `whatsapp_business_messaging`.
+   - `WHATSAPP_PHONE_ID`: ה-Phone number ID של מספר השולח (WhatsApp Manager > API Setup).
+4. ב-WhatsApp Manager יוצרים תבנית (קטגוריה Utility), למשל `screen_offline`, שבגוף שלה 3 משתנים: `{{1}}` שם המסך, `{{2}}` רשימת הניגון, `{{3}}` ממתי ללא תקשורת. אחרי שהיא מאושרת, כותבים את השם והשפה בדף **התראות**, עם מספרי הוואטסאפ.
+5. בכל מסך: **עריכה** > "מספר סידורי (SN) של הנגן ב-Vnnox". מכאן מצב התקשורת שלו נלקח מ-Vnnox.
+6. (מומלץ) עדכון מצב מ-Vnnox כל 5 דקות גם כשאף אחד לא פותח את הממשק: מפעילים את התוסף `pg_net` (**Database** > **Extensions**), שומרים ב-**Vault** את מפתח ה-service role בשם `service_role_key`, ומריצים ב-SQL Editor (עם כתובת הפרויקט):
+   ```sql
+   select cron.schedule('vnnox-status', '*/5 * * * *', $$
+     select net.http_post(
+       url := 'https://<project>.supabase.co/functions/v1/vnnox-status',
+       headers := jsonb_build_object('Content-Type', 'application/json',
+         'Authorization', 'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = 'service_role_key')),
+       body := '{}'::jsonb)
+   $$);
+   ```
+
+לא נבדק מול חשבון VNNOX אמיתי. אם מצב המסכים לא מתעדכן, הממשק מציג את הדיווח של הנגן שלנו, ובקונסול של הדפדפן מופיעה השגיאה מ-`vnnox-status`.
+
+מה השתנה בממשק:
+- **מצב מסכים:** מסך עם מספר סידורי מקבל את המצב מ-Vnnox (מסומן "Vnnox").
+- **אחרי שינוי ברשימת ניגון** שיש בה מסכים ללא תקשורת נפתח חלון עם המסכים וכפתור "שליחת וואטסאפ".
+- **בלעדי בסלוט:** בקריאייטיב, תחת "זמנים ותאריכים". בתאריכים שלו הסלוט מנגן רק אותו, ואחר כך חוזר לרגיל. צריך תאריך סיום.
+- **נגן p1.13:** מכיר תוכן בלעדי. נגן ישן מתעלם ממנו וממשיך ברוטציה הרגילה, אז כדאי שכל המסכים יטענו מחדש (Vnnox טוען כל שעה).
+
 ## 3. הגדרה ב-Vnnox (פעם אחת לכל מסך)
 
 1. יוצרים תוכנית עם **עמוד אחד** ובו ווידג'ט **Webpage** על כל שטח המסך.

@@ -87,6 +87,7 @@ button.big{padding:11px 20px;font-size:15px;min-height:44px}
 button.link{border:0;background:none;color:var(--accent);padding:4px 6px;min-height:0;font-weight:500}
 button.link:hover{background:none;color:var(--accent-ink);text-decoration:underline}
 button:disabled,button:disabled:hover{opacity:.35;cursor:default;background:#fff;border-color:var(--line-2)}
+button.primary:disabled,button.primary:disabled:hover{background:var(--ink);border-color:var(--ink);color:#fff}
 input,select,textarea{font:inherit;font-size:14px;border:1px solid var(--line-2);border-radius:var(--radius-sm);padding:7px 10px;min-height:36px;background:#fff;max-width:100%;color:var(--text);transition:border-color .15s,box-shadow .15s}
 textarea{resize:vertical;line-height:1.5}
 select{padding-inline-end:30px;appearance:none;-webkit-appearance:none;cursor:pointer;
@@ -248,6 +249,13 @@ dialog[open]{animation:dlg-in .2s cubic-bezier(.3,.7,.4,1)}
 @keyframes dlg-in{from{opacity:0;transform:translateY(8px) scale(.985)}}
 dialog::backdrop{background:rgba(17,20,24,.5);backdrop-filter:blur(2px)}
 dialog.wide{max-width:740px}
+.row.filters{gap:8px;margin-bottom:10px}
+.row.filters input[type=search]{flex:1 1 260px;min-width:0}
+.row.bulk{position:sticky;top:0;z-index:2;background:var(--bg);padding:8px 0;gap:8px;flex-wrap:wrap}
+table.players td{vertical-align:middle}
+table.players td:nth-child(5),table.players td:last-child{white-space:nowrap;min-width:0}
+.urls{max-height:50vh;overflow:auto}
+.urls code{font-size:12px;word-break:break-all;white-space:normal}
 dialog form{display:flex;flex-direction:column;gap:14px}
 dialog h2{font-size:19px;font-weight:700}
 dialog form > .row:last-child{padding-top:6px}

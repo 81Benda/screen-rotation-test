@@ -7,7 +7,7 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.21 · 19.12.2026';
+const ADMIN_VERSION = '1.22 · 19.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -994,11 +994,17 @@ async function groupPage(id) {
     if (f.newkey === 'yes') row.player_key = uuid().replace(/-/g, '');
     return row;
   };
-  $('#addscreen').onclick = async () => {
+  const addOne = async () => {
     const row = await screenForm('מסך חדש', {});
     if (!row) return;
     const { error } = await db.from('screens').insert({ group_id: group.id, ...row });
     if (!fail(error && error.code === '23505' && /vnnox_sn/.test(error.message) ? new Error('המספר הסידורי הזה כבר שייך למסך אחר') : error, 'הוספת מסך')) { vnnoxAt = 0; route(); }
+  };
+  // several Vnnox players at once; with no player list (Vnnox not set up), the single form
+  $('#addscreen').onclick = async () => {
+    const r = await addScreensDialog(group);
+    if (r === 'one') return addOne();
+    if (r) route();
   };
 
   $$('[data-slot]').forEach((el) => {
@@ -1579,6 +1585,80 @@ async function playersPage() {
     if (!fail(error, 'ביטול שיוך')) { toast('השיוך בוטל'); route(); }
   };
   draw(); bar();
+}
+
+// Adding screens to a playlist: pick one or more Vnnox players (search, check boxes). A player
+// that is a screen of another playlist moves here, after a confirm. Answers true when screens
+// were added, 'one' for the single-screen form (no Vnnox list, or a screen with no player).
+async function addScreensDialog(group) {
+  const [pl, sc, gs] = await Promise.all([vnnoxPlayers(),
+    db.from('screens').select('id,name,group_id,vnnox_sn').not('vnnox_sn', 'is', null),
+    db.from('groups').select('id,name')]);
+  if (!pl.players.length) return 'one';
+  if (fail(sc.error || gs.error, 'טעינה')) return false;
+  const gName = Object.fromEntries(gs.data.map((x) => [x.id, x.name]));
+  const bySn = new Map(sc.data.filter((x) => x.vnnox_sn).map((x) => [x.vnnox_sn.trim().toLowerCase(), x]));
+  const players = pl.players.map((p) => ({ ...p, screen: bySn.get(p.sn.toLowerCase()) || null }))
+    .filter((p) => !p.screen || p.screen.group_id !== group.id);
+  const picked = new Set();
+  const res = await openDialog(h`<h2 style="margin:0">הוספת מסכים לרשימה "${esc(group.name)}"</h2>
+    <p class="small muted">מסמנים נגן אחד או יותר מ-Vnnox. כל נגן נהיה מסך ברשימה, עם השם שלו ב-Vnnox${group.width ? ' ובגודל ' + dims(group.width, group.height) : ''}.</p>
+    <div class="row"><input type="search" data-a="q" placeholder="חיפוש לפי שם, דגם או מספר סידורי" autocomplete="off" style="flex:1">
+      <label class="row small" style="gap:6px;flex:none"><input type="checkbox" data-a="free" checked>רק לא משויכים</label></div>
+    <div class="row small"><label class="row" style="gap:6px"><input type="checkbox" data-a="all">סימון כל המוצגים</label><span class="spacer"></span><span class="muted" data-a="n"></span></div>
+    <div class="picklist" data-a="list"></div>
+    <div class="row"><button class="primary" data-a="ok" disabled>הוספה</button><button data-a="cancel">ביטול</button><span class="spacer"></span><button class="link small" data-a="one">מסך בלי נגן Vnnox</button></div>`, (d, done) => {
+    const q = $('[data-a=q]', d), free = $('[data-a=free]', d), list = $('[data-a=list]', d), all = $('[data-a=all]', d), ok = $('[data-a=ok]', d), n = $('[data-a=n]', d);
+    let shown = [];
+    const count = () => {
+      const k = picked.size;
+      n.textContent = (k ? 'נבחרו ' + k + ' · ' : '') + shown.length + ' מוצגים';
+      ok.disabled = !k;
+      ok.textContent = k > 1 ? 'הוספת ' + k + ' מסכים' : 'הוספה';
+      all.checked = shown.length > 0 && shown.every((p) => picked.has(p.sn));
+      all.indeterminate = !all.checked && shown.some((p) => picked.has(p.sn));
+    };
+    const draw = () => {
+      const t = q.value.trim().toLowerCase();
+      shown = players.filter((p) => (!free.checked || !p.screen)
+        && (!t || [p.name, p.product, p.sn].some((x) => x && x.toLowerCase().includes(t))));
+      list.innerHTML = shown.slice(0, 400).map((p) => h`<label class="pick-row"><input type="checkbox" data-sn="${esc(p.sn)}" ${picked.has(p.sn) ? 'checked' : ''}>
+        <span class="dot ${p.online ? 'ok' : 'bad'}" title="${p.online ? 'מחובר' : 'ללא תקשורת'}"></span>
+        <span><b>${esc(p.name)}</b> <span class="meta">${esc(p.product)} · <bdi dir="ltr">${esc(p.sn)}</bdi>${p.screen ? ' · ברשימה "' + esc(gName[p.screen.group_id] || '') + '"' : ''}</span></span></label>`).join('')
+        || '<p class="muted small">אין נגנים שמתאימים לחיפוש.</p>';
+      $$('[data-sn]', list).forEach((cb) => { cb.onchange = () => { if (cb.checked) picked.add(cb.dataset.sn); else picked.delete(cb.dataset.sn); count(); }; });
+      count();
+    };
+    q.oninput = draw; free.onchange = draw;
+    q.onkeydown = (e) => { if (e.key === 'Enter') e.preventDefault(); };
+    all.onchange = () => { shown.forEach((p) => (all.checked ? picked.add(p.sn) : picked.delete(p.sn))); draw(); };
+    ok.onclick = () => done('add');
+    $('[data-a=cancel]', d).onclick = () => done(null);
+    $('[data-a=one]', d).onclick = () => done('one');
+    draw(); q.focus();
+  }, 'wide');
+  if (res !== 'add') return res;
+  const list = players.filter((p) => picked.has(p.sn));
+  const moving = list.filter((p) => p.screen), fresh = list.filter((p) => !p.screen);
+  if (moving.length && !(await confirmBox((moving.length === 1 ? 'נגן אחד כבר משויך לרשימה אחרת ויעבור' : moving.length + ' נגנים כבר משויכים לרשימות אחרות ויעברו') + ' לרשימה "' + group.name + '": '
+    + moving.slice(0, 5).map((p) => p.name + ' (מ-' + (gName[p.screen.group_id] || '') + ')').join(', ') + (moving.length > 5 ? ' ועוד ' + (moving.length - 5) : '') + '. הרשימה הקודמת תפסיק להתנגן עליהם.'))) return false;
+  const errors = [], created = [];
+  for (let i = 0; i < fresh.length; i += 100) {
+    const rows = fresh.slice(i, i + 100).map((p) => ({ group_id: group.id, name: p.name || p.sn, vnnox_sn: p.sn, vnnox_name: p.name || null }));
+    const { data, error } = await db.from('screens').insert(rows).select('id,name,group_id,vnnox_sn,vnnox_name,player_key');
+    if (error) errors.push(error.code === '23505' ? 'אחד הנגנים כבר שייך למסך אחר. רענן את הדף ונסה שוב' : error.message);
+    else created.push(...data);
+  }
+  for (const p of moving) {
+    const { error } = await db.from('screens').update({ group_id: group.id, width: null, height: null }).eq('id', p.screen.id);
+    if (error) errors.push(p.name + ': ' + error.message);
+  }
+  if (errors.length) fail(new Error(errors.slice(0, 3).join(' · ')), 'הוספת מסכים');
+  else toast('נוספו ' + (created.length + moving.length) + ' מסכים לרשימה', 4000);
+  vnnoxAt = 0;
+  if (created.length || moving.length) playlistChanged([group.id]);
+  if (created.length) await urlsDialog(created, 'מסכים חדשים ברשימה "' + group.name + '"');
+  return created.length + moving.length > 0;
 }
 
 // The player URLs of screens, to paste into each player's Webpage widget in Vnnox.

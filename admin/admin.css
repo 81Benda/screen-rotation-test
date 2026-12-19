@@ -255,6 +255,12 @@ dialog.wide{max-width:740px}
 table.players td{vertical-align:middle}
 table.players td:nth-child(5),table.players td:last-child{white-space:nowrap;min-width:0}
 .urls{max-height:50vh;overflow:auto}
+.picklist{max-height:48vh;overflow:auto;border:1px solid var(--line-2);border-radius:var(--radius-sm);background:#fff}
+.pick-row{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);cursor:pointer;font-size:14px}
+.pick-row:last-child{border-bottom:0}
+.pick-row:hover{background:#fafbfc}
+.pick-row input{width:auto;min-height:0}
+.pick-row .dot{margin:0}
 .urls code{font-size:12px;word-break:break-all;white-space:normal}
 dialog form{display:flex;flex-direction:column;gap:14px}
 dialog h2{font-size:19px;font-weight:700}

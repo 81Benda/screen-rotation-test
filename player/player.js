@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.13';
+  var VERSION = 'p1.14';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -95,6 +95,33 @@
     dayMemoMin = minute; dayMemo = y + '-' + m + '-' + d;
     return dayMemo;
   }
+  // Israel date and time to the minute ("2026-12-19 08:30"), for creatives' start and end times.
+  var timeFmt = null;
+  try { timeFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }); } catch (e) {}
+  var minMemoMin = -1, minMemo = '';
+  function minStr(ms) {
+    var minute = Math.floor(ms / 60000);
+    if (minute === minMemoMin) return minMemo;
+    var hh, mm;
+    if (timeFmt && timeFmt.formatToParts) {
+      var parts = timeFmt.formatToParts(new Date(ms));
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].type === 'hour') hh = parts[i].value;
+        else if (parts[i].type === 'minute') mm = parts[i].value;
+      }
+    }
+    if (!hh) { var dt = new Date(ms); hh = z(dt.getHours()); mm = z(dt.getMinutes()); }
+    if (hh === '24') hh = '00';
+    minMemoMin = minute; minMemo = dayStr(ms) + ' ' + hh + ':' + mm;
+    return minMemo;
+  }
+  // Is a creative on at this Israel minute? From its start date and time (00:00 when not set) to
+  // the end of its end date and time's minute (23:59 when not set).
+  function isOn(c, at) {
+    if (c.start && c.start + ' ' + (c.start_time || '00:00') > at) return false;
+    if (c.end && c.end + ' ' + (c.end_time || '23:59') < at) return false;
+    return true;
+  }
 
   // ---------------------------------------------------------------- schedule
   var sched = null, schedJson = '', schedVer = 0, schedOkAt = parseInt(lsGet('sched_at'), 10) || 0, schedError = '';
@@ -128,7 +155,7 @@
 
   function setSchedule(s, json) {
     sched = s; schedJson = json; schedVer++;
-    actMemoKey = '';
+    minCycKey = ''; cycMemo = {}; cycMemoN = 0;
     // add absolute URLs once
     for (var i = 0; i < s.slots.length; i++) {
       var cs = s.slots[i].creatives || [];
@@ -323,7 +350,7 @@
   // from a fixed point in time, so every screen with the same schedule computes the same
   // thing, even right after a page reload.
   var MAX_CYCLE_LOOPS = 2000;
-  var actMemoKey = '', actMemo = null;
+  var minCycKey = '', minCyc = null, cycMemo = {}, cycMemoN = 0;
   function gcd(a, b) { while (b) { var t = b; b = a % b; a = t; } return a; }
   function secsMs(c) { return Math.max(1000, Math.round((parseFloat(c.seconds) || 10) * 1000)); }
   function choiceIdx(a, loop) {
@@ -336,22 +363,32 @@
     for (var i = 0; i < act.length; i++) sum += secsMs(act[i].list[choiceIdx(act[i], loop)]);
     return sum;
   }
-  function cycleFor(day) {
-    var key = schedVer + '|' + day;
-    if (key === actMemoKey) return actMemo;
-    var act = [], i, j;
+  // The cycle of the creatives that are on at this minute. It changes when one starts or ends
+  // (a date, or a time of day); every screen of the playlist changes at the same minute.
+  function cycleFor(ms) {
+    var at = minStr(ms), mkey = schedVer + '|' + at;
+    if (mkey === minCycKey) return minCyc;
+    var act = [], ids = [], i, j;
     for (i = 0; i < sched.slots.length; i++) {
       var s = sched.slots[i], list = [], cs = s.creatives || [];
-      for (j = 0; j < cs.length; j++) {
-        var c = cs[j];
-        if (c.start && c.start > day) continue;
-        if (c.end && c.end < day) continue;
-        list.push(c);
-      }
+      for (j = 0; j < cs.length; j++) if (isOn(cs[j], at)) list.push(cs[j]);
       list = exclusiveOnly(list);
-      if (list.length) act.push({ slot: s, list: list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
+      if (!list.length) continue;
+      act.push({ slot: s, list: list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
+      for (j = 0; j < list.length; j++) ids.push(list[j].id);
+      ids.push('|');
     }
-    var cyc = { act: act, P: 1, D: 0, starts: [0] };
+    var key = schedVer + '|' + ids.join(',');
+    var cyc = cycMemo[key];
+    if (!cyc) {
+      if (++cycMemoN > 8) { cycMemo = {}; cycMemoN = 1; } // keep a few: planAt also looks ahead
+      cyc = cycMemo[key] = buildCycle(act);
+    }
+    minCycKey = mkey; minCyc = cyc;
+    return cyc;
+  }
+  function buildCycle(act) {
+    var i, j, cyc = { act: act, P: 1, D: 0, starts: [0] };
     if (act.length) {
       for (i = 0; i < act.length; i++) {
         var L = act[i].seq ? act[i].seq.length : act[i].list.length;
@@ -359,7 +396,6 @@
       }
       for (j = 0; j < cyc.P; j++) { cyc.D += loopMs(act, j); cyc.starts.push(cyc.D); }
     }
-    actMemoKey = key; actMemo = cyc;
     return cyc;
   }
 
@@ -387,7 +423,7 @@
   // What should be on screen at time ms (server clock).
   function planAt(ms) {
     if (!sched || !sched.group) return null;
-    var cyc = cycleFor(dayStr(ms));
+    var cyc = cycleFor(ms);
     if (!cyc.act.length) return { empty: true };
     var g = Math.floor(ms / cyc.D), r = ms - g * cyc.D;
     // which loop of the cycle (binary search in the loop start times)

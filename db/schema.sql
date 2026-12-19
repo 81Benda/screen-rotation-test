@@ -136,6 +136,8 @@ begin
             'duration', c.duration,
             'start', c.start_date,
             'end', c.end_date,
+            'start_time', to_char(c.start_time, 'HH24:MI'),  -- v8: on from start date + time
+            'end_time', to_char(c.end_time, 'HH24:MI'),      -- to the end of end date + time's minute
             'weight', c.weight,
             'exclusive', c.exclusive,  -- v7: plays alone in its slot on its dates
             'seconds', greatest(1, coalesce(c.play_seconds,
@@ -578,20 +580,23 @@ end $$;
 -- Shared assignment: a change of dates, play time or weight in one playlist goes to all of them.
 -- (Enabled and removal stay per creative; the admin pages remove all of a shared one together.)
 alter table public.creatives add column if not exists exclusive boolean not null default false; -- v7, see below
+alter table public.creatives add column if not exists start_time time not null default '00:00'; -- v8, see below
+alter table public.creatives add column if not exists end_time time not null default '23:59';
 create or replace function public.creatives_sync_link()
 returns trigger language plpgsql set search_path = public as $$
 begin
   if new.link_id is not null and pg_trigger_depth() = 1
-     and (new.start_date, new.end_date, new.play_seconds, new.weight, new.exclusive)
-         is distinct from (old.start_date, old.end_date, old.play_seconds, old.weight, old.exclusive) then
+     and (new.start_date, new.end_date, new.play_seconds, new.weight, new.exclusive, new.start_time, new.end_time)
+         is distinct from (old.start_date, old.end_date, old.play_seconds, old.weight, old.exclusive, old.start_time, old.end_time) then
     update public.creatives set start_date = new.start_date, end_date = new.end_date,
-      play_seconds = new.play_seconds, weight = new.weight, exclusive = new.exclusive
+      play_seconds = new.play_seconds, weight = new.weight, exclusive = new.exclusive,
+      start_time = new.start_time, end_time = new.end_time
     where link_id = new.link_id and id <> new.id;
   end if;
   return null;
 end $$;
 drop trigger if exists creatives_sync_link on public.creatives;
-create trigger creatives_sync_link after update of start_date, end_date, play_seconds, weight, exclusive on public.creatives
+create trigger creatives_sync_link after update of start_date, end_date, play_seconds, weight, exclusive, start_time, end_time on public.creatives
 for each row execute function public.creatives_sync_link();
 
 -- A screen has its playlist's size. A screen of another size can't be added to a playlist or
@@ -734,3 +739,18 @@ alter table public.whatsapp_log enable row level security;
 drop policy if exists admin_read on public.whatsapp_log;
 create policy admin_read on public.whatsapp_log for select to authenticated using (public.is_admin());
 revoke insert, update, delete on public.whatsapp_log from anon, authenticated;
+
+-- =====================================================================================
+-- v8 (PRD V0.18): a start time and an end time for each creative (Israel time).
+-- =====================================================================================
+-- A creative is on from start_date at start_time to end_date at end_time, to the end of that
+-- minute. Defaults 00:00 and 23:59 = whole days, as before. With no date the time is not used.
+alter table public.creatives add column if not exists start_time time not null default '00:00';
+alter table public.creatives add column if not exists end_time time not null default '23:59';
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'creatives_time_order') then
+    alter table public.creatives add constraint creatives_time_order
+      check (start_date is null or end_date is null or end_date > start_date or (end_date = start_date and end_time >= start_time));
+  end if;
+end $$;

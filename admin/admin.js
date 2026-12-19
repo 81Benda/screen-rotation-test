@@ -48,6 +48,18 @@ const TZ = 'Asia/Jerusalem';
 const ilDate = (d) => (d ? d.split('-').reverse().join('.') : '');
 const todayIL = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date());
 const dayIL = (iso) => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date(iso));
+// Israel date and time to the minute: "2026-12-19 08:30".
+const minIL = (ms = Date.now()) => dayIL(ms) + ' ' + new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(ms)).replace(/^24/, '00');
+// A creative's start and end time ("08:30"); the database gives "08:30:00".
+const hm = (t, dflt) => (t ? String(t).slice(0, 5) : dflt);
+const startAt = (c) => (c.start_date ? c.start_date + ' ' + hm(c.start_time, '00:00') : null);
+const endAt = (c) => (c.end_date ? c.end_date + ' ' + hm(c.end_time, '23:59') : null);
+// On at this Israel minute: from start date + time to the end of end date + time's minute
+// (same rule as isOn in player/player.js).
+const isOn = (c, at) => !(startAt(c) && startAt(c) > at) && !(endAt(c) && endAt(c) < at);
+const isOver = (c, at) => !!(endAt(c) && endAt(c) < at);
+// "19.12.2026" or "19.12.2026 08:30" when the time is not the default
+const whenText = (d, t, dflt) => ilDate(d) + (hm(t, dflt) !== dflt ? ' ' + hm(t, dflt) : '');
 const fmtTime = (ms) => new Intl.DateTimeFormat('he-IL', { timeZone: TZ, hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date(ms));
 const fmtDateTime = (iso) => (iso ? new Intl.DateTimeFormat('he-IL', { timeZone: TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(iso)) : '');
 const mediaUrl = (path) => (path ? db.storage.from('media').getPublicUrl(path).data.publicUrl : '');
@@ -251,27 +263,28 @@ function planner(group, slots, creatives) {
   const gcd = (a, b) => { while (b) [a, b] = [b, a % b]; return a; };
   const ms = (c) => Math.max(1000, Math.round(playSecs(c, group) * 1000));
   const choice = (a, loop) => (a.list.length === 1 ? 0 : a.seq ? a.seq[loop % a.seq.length] : loop % a.list.length);
-  const byDay = {};
-  function cycle(day) {
-    if (byDay[day]) return byDay[day];
+  const byKey = {}, byMin = {};
+  function cycle(at) {
+    if (byMin[at]) return byMin[at];
     const act = [];
     for (const s of slots) {
       if (!s.enabled) continue;
-      let list = creatives.filter((c) => c.slot_id === s.id && c.enabled && !(c.start_date && c.start_date > day) && !(c.end_date && c.end_date < day))
+      let list = creatives.filter((c) => c.slot_id === s.id && c.enabled && isOn(c, at))
         .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id < b.id ? -1 : 1));
       const ex = list.filter((c) => c.exclusive);
       if (ex.length) list = ex; // an exclusive creative plays alone in its slot on its dates (player.js exclusiveOnly)
       if (list.length) act.push({ slot: s, list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
     }
+    const key = act.map((a) => a.list.map((c) => c.id).join(',')).join('|');
+    if (byKey[key]) return (byMin[at] = byKey[key]);
     let P = 1, D = 0;
     const starts = [0];
     for (const a of act) { const L = a.seq ? a.seq.length : a.list.length; P = Math.min(2000, (P / gcd(P, L)) * L); }
     if (act.length) for (let k = 0; k < P; k++) { for (const a of act) D += ms(a.list[choice(a, k)]); starts.push(D); }
-    return (byDay[day] = { act, P, D, starts });
+    return (byMin[at] = byKey[key] = { act, P, D, starts });
   }
   return (t) => {
-    const day = new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date(t));
-    const cyc = cycle(day);
+    const cyc = cycle(minIL(t));
     if (!cyc.act.length) return null;
     const g = Math.floor(t / cyc.D), r = t - g * cyc.D;
     let lo = 0, hi = cyc.P - 1;
@@ -465,6 +478,8 @@ async function assignDialog(items, title, { allowEmpty = false, okText = 'שיב
     <div class="fields two">
       <label>מתאריך<input type="date" name="start_date"></label>
       <label>עד תאריך<input type="date" name="end_date"></label>
+      <label>משעה<input type="time" name="start_time" value="00:00"></label>
+      <label>עד שעה<input type="time" name="end_time" value="23:59"></label>
       <label>זמן ניגון (שניות)<input type="number" name="play_seconds" min="1" max="600" step="0.5" placeholder="תמונה: ברירת מחדל, סרטון: אורכו"></label>
       <label>משקל (בסלוט לפי משקלים)<input type="number" name="weight" min="1" max="100" value="1"></label>
     </div>
@@ -485,9 +500,10 @@ async function assignDialog(items, title, { allowEmpty = false, okText = 'שיב
       const err = (t) => { $('[data-err]', d).textContent = t; };
       if (!targets.length && !allowEmpty) return err('בחר לפחות רשימת ניגון אחת');
       if (targets.some((t) => !sizeOf(t.group))) return err('לרשימה "' + targets.find((t) => !sizeOf(t.group)).group.name + '" אין גודל מסך. קבע אותו בהגדרות הרשימה');
-      if (f.start_date && f.end_date && f.end_date < f.start_date) return err('תאריך הסיום לפני תאריך ההתחלה');
+      const st = f.start_time || '00:00', et = f.end_time || '23:59';
+      if (f.start_date && f.end_date && f.end_date + ' ' + et < f.start_date + ' ' + st) return err('זמן הסיום לפני זמן ההתחלה');
       const ps = f.play_seconds === '' ? null : Math.max(1, Math.min(600, Math.round(parseFloat(f.play_seconds) * 10) / 10 || 10));
-      done({ targets, settings: { start_date: f.start_date || null, end_date: f.end_date || null, play_seconds: ps, weight: Math.max(1, Math.min(100, parseInt(f.weight, 10) || 1)) } });
+      done({ targets, settings: { start_date: f.start_date || null, end_date: f.end_date || null, start_time: st, end_time: et, play_seconds: ps, weight: Math.max(1, Math.min(100, parseInt(f.weight, 10) || 1)) } });
     };
   }, 'wide');
 }
@@ -658,10 +674,10 @@ async function groupsPage() {
     db.from('groups').select('*').order('name'),
     db.from('screens').select('id,group_id,last_seen'),
     db.from('slots').select('id,group_id,enabled'),
-    db.from('creatives').select('id,slot_id,enabled,end_date'),
+    db.from('creatives').select('id,slot_id,enabled,end_date,end_time'),
   ]);
   if (fail(g.error || s.error || sl.error || c.error, 'טעינה')) return;
-  const today = todayIL();
+  const nowAt = minIL();
   app.innerHTML = h`<div class="hero"><div><h1>רשימות ניגון</h1>
       <div class="muted small">רשימת ניגון היא כמה מסכים באותו גודל שמציגים את אותו סבב באותו רגע, למשל כל הטוטמים במתחם אחד.</div></div>
       <span class="spacer"></span><a class="btn" href="#/bank">העלאה לכמה רשימות</a><button class="primary" id="addg">${ICON.plus}רשימת ניגון חדשה</button></div>
@@ -670,7 +686,7 @@ async function groupsPage() {
       const online = scr.filter((x) => screenState(x).cls === 'ok').length;
       const slots = sl.data.filter((x) => x.group_id === grp.id && x.enabled);
       const slotIds = new Set(slots.map((x) => x.id));
-      const live = c.data.filter((x) => slotIds.has(x.slot_id) && x.enabled && !(x.end_date && x.end_date < today)).length;
+      const live = c.data.filter((x) => slotIds.has(x.slot_id) && x.enabled && !isOver(x, nowAt)).length;
       return h`<div class="card groupcard" data-href="#/group/${grp.id}">
         <div class="row nowrap"><a class="gname" href="#/group/${grp.id}">${esc(grp.name)}</a><span class="spacer"></span>${sizeChip(grp)}</div>
         <div class="shape">${frame(grp, '', 220, 70)}</div>
@@ -712,7 +728,7 @@ async function groupPage(id) {
   }
   const shared = (c) => (c.link_id && links[c.link_id] && links[c.link_id].length > 1 ? links[c.link_id] : null);
   const placeName = (x) => (x.slots && x.slots.groups ? x.slots.groups.name : '?') + (x.slots && x.slots.label ? ' › ' + x.slots.label : '');
-  const today = todayIL();
+  const today = todayIL(), nowAt = minIL();
   // the original's size, for the "another shape" warnings (the file played has the playlist's size)
   const srcOf = (c) => c.media || c;
   const adapted = (c) => isAdapted(c.variant, group);
@@ -725,23 +741,24 @@ async function groupPage(id) {
     else if (note) w.push(['', note]);
     if (c.kind === 'video' && c.play_seconds && c.duration && Number(c.play_seconds) < c.duration - 0.2) w.push(['warn', 'הסרטון ייחתך אחרי ' + c.play_seconds + ' שנ\'']);
     if (sizeOf(group) && c.media && !adapted(c)) w.push(['bad', 'הקובץ לא מותאם ל-' + dimsText(group.width, group.height) + (c.kind === 'video' ? ' (סרטון לא מכווץ עלול להיתקע במסך)' : '') + '. לחץ "התאמה לרשימה"']);
-    if (c.end_date && c.end_date < today) w.push(['', 'הסתיים']);
-    else if (c.start_date && c.start_date > today) w.push(['', 'מתחיל ב-' + ilDate(c.start_date)]);
-    if (c.exclusive) w.push(['ok', 'בלעדי בסלוט' + (c.end_date ? ' עד ' + ilDate(c.end_date) : '')]);
+    if (isOver(c, nowAt)) w.push(['', 'הסתיים']);
+    else if (startAt(c) && startAt(c) > nowAt) w.push(['', 'מתחיל ב-' + whenText(c.start_date, c.start_time, '00:00')]);
+    if (c.exclusive) w.push(['ok', 'בלעדי בסלוט' + (c.end_date ? ' עד ' + whenText(c.end_date, c.end_time, '23:59') : '')]);
     else {
       const ex = exclusiveNow(c.slot_id);
-      if (ex.length && c.enabled) w.push(['warn', 'מושהה: "' + ex[0].name + '" בלעדי בסלוט עד ' + ilDate(ex.map((x) => x.end_date).sort().pop())]);
+      const last = ex.slice().sort((a, b) => (endAt(a) < endAt(b) ? -1 : 1)).pop();
+      if (ex.length && c.enabled) w.push(['warn', 'מושהה: "' + ex[0].name + '" בלעדי בסלוט עד ' + whenText(last.end_date, last.end_time, '23:59')]);
     }
     return w;
   }
   // exclusive creatives that play today in this slot (the rest of the slot waits for them)
   function exclusiveNow(slotId) {
-    return creatives.filter((x) => x.slot_id === slotId && x.exclusive && x.enabled && !(x.start_date && x.start_date > today) && !(x.end_date && x.end_date < today));
+    return creatives.filter((x) => x.slot_id === slotId && x.exclusive && x.enabled && isOn(x, nowAt));
   }
 
   const slotHtml = (s, i) => {
     const list = creatives.filter((c) => c.slot_id === s.id);
-    const liveN = list.filter((c) => c.enabled && !(c.end_date && c.end_date < today)).length;
+    const liveN = list.filter((c) => c.enabled && !isOver(c, nowAt)).length;
     return h`<section class="slot ${s.enabled ? '' : 'off'}" data-slot="${s.id}">
       <div class="slot-head">
         <span class="pos" title="מיקום בסבב">${i + 1}</span>
@@ -775,7 +792,9 @@ async function groupPage(id) {
               <div class="fields">
                 <label>זמן ניגון (שניות)<input type="number" step="0.5" min="1" max="600" data-f="play_seconds" value="${c.play_seconds ?? ''}" placeholder="${playSecs({ ...c, play_seconds: null }, group)} (ברירת מחדל)"></label>
                 <label>מתאריך<input type="date" data-f="start_date" value="${c.start_date || ''}"></label>
+                <label>משעה<input type="time" data-f="start_time" value="${hm(c.start_time, '00:00')}" ${c.start_date ? '' : 'disabled title="קודם בוחרים תאריך"'}></label>
                 <label>עד תאריך<input type="date" data-f="end_date" value="${c.end_date || ''}"></label>
+                <label>עד שעה<input type="time" data-f="end_time" value="${hm(c.end_time, '23:59')}" ${c.end_date ? '' : 'disabled title="קודם בוחרים תאריך"'}></label>
                 ${s.rotation === 'weighted' ? h`<label>משקל<input type="number" min="1" max="100" data-f="weight" value="${c.weight}"></label>` : ''}
                 <label class="check wide" title="בתאריכים שלו הסלוט מנגן רק אותו. כשהם עוברים, הסלוט חוזר לרוטציה הרגילה"><input type="checkbox" data-f="exclusive" ${c.exclusive ? 'checked' : ''}> בלעדי בסלוט: רק הוא מתנגן בתאריכים שלו</label>
                 <button data-a="delcr" class="danger wide">הסרה מהסלוט</button>
@@ -955,16 +974,19 @@ async function groupPage(id) {
           const k = inp.dataset.f;
           let v = inp.type === 'checkbox' ? inp.checked : inp.value;
           if (inp.type === 'date') v = v || null;
+          if (k === 'start_time') v = v || '00:00';
+          if (k === 'end_time') v = v || '23:59';
           if (k === 'weight') v = Math.max(1, Math.min(100, parseInt(v, 10) || 1));
           if (k === 'play_seconds') v = v === '' ? null : Math.max(1, Math.min(600, Math.round(parseFloat(v) * 10) / 10 || 10));
-          const back = () => { if (inp.type === 'checkbox') inp.checked = c[k]; else inp.value = c[k] ?? ''; };
+          const back = () => { if (inp.type === 'checkbox') inp.checked = c[k]; else if (inp.type === 'time') inp.value = hm(c[k], k === 'start_time' ? '00:00' : '23:59'); else inp.value = c[k] ?? ''; };
           const sd = k === 'start_date' ? v : c.start_date, ed = k === 'end_date' ? v : c.end_date;
-          if (sd && ed && ed < sd) { toast('תאריך הסיום לפני תאריך ההתחלה'); back(); return; }
+          const next = { ...c, [k]: v };
+          if (sd && ed && endAt(next) < startAt(next)) { toast(ed < sd ? 'תאריך הסיום לפני תאריך ההתחלה' : 'שעת הסיום לפני שעת ההתחלה'); back(); return; }
           // exclusive content needs an end date, so it can't take the slot for good
           if ((k === 'exclusive' ? v : c.exclusive) && !ed) { toast(k === 'exclusive' ? 'לתוכן בלעדי צריך תאריך סיום. קבע "עד תאריך" ואז סמן' : 'לתוכן בלעדי צריך תאריך סיום', 5000); back(); return; }
           // a shared assignment: dates, play time, weight and exclusive change in all its playlists
           const sh = shared(c);
-          if (sh && ['start_date', 'end_date', 'play_seconds', 'weight', 'exclusive'].includes(k)
+          if (sh && ['start_date', 'end_date', 'start_time', 'end_time', 'play_seconds', 'weight', 'exclusive'].includes(k)
             && !(await confirmBox(`השינוי יחול על ${sh.length} המקומות של השיבוץ המשותף:\n${sh.map((x) => '• ' + placeName(x)).join('\n')}\n\nלהמשיך?`))) { back(); return; }
           const { error } = await db.from('creatives').update({ [k]: v }).eq('id', c.id);
           if (!fail(error, 'שמירה')) {
@@ -1441,7 +1463,7 @@ async function nowPage(params) {
   if (sq.error) return retry(sq.error.message);
   let creatives = [];
   if (sq.data.length) {
-    const cq = await db.from('creatives').select('id,slot_id,name,kind,file_path,poster_path,width,height,duration,play_seconds,start_date,end_date,weight,enabled,exclusive,created_at').in('slot_id', sq.data.map((s) => s.id));
+    const cq = await db.from('creatives').select('id,slot_id,name,kind,file_path,poster_path,width,height,duration,play_seconds,start_date,end_date,start_time,end_time,weight,enabled,exclusive,created_at').in('slot_id', sq.data.map((s) => s.id));
     if (cq.error) return retry(cq.error.message);
     creatives = cq.data;
   }

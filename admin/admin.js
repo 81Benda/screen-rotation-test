@@ -7,7 +7,7 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.20 · 19.12.2026';
+const ADMIN_VERSION = '1.21 · 19.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -243,23 +243,30 @@ function formDialog(title, fields, okText = 'שמירה', intro = '') {
         : f.type === 'picker'
         // a list to pick from, with a search box above it (f.options: [[value, label]])
         ? h`<div class="f pickf">${esc(f.label)}<input type="search" data-pick-search="${f.name}" placeholder="${esc(f.placeholder || 'חיפוש')}" autocomplete="off">
-            <select name="${f.name}" size="8" data-pick="${f.name}" dir="auto">${f.options.map(([v, l]) => h`<option value="${esc(v)}" ${String(v) === String(f.value) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>${f.note ? h`<span class="small muted">${f.note}</span>` : ''}</div>`
+            <select name="${f.name}" size="8" data-pick="${f.name}" dir="auto">${f.options.map(([v, l]) => h`<option value="${esc(v)}" ${String(v) === String(f.value) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>${f.note ? h`<span class="small muted" data-pick-count="${f.name}" data-all="${esc(f.note)}">${f.note}</span>` : ''}</div>`
         : h`<label class="f">${esc(f.label)}<input name="${f.name}" type="${f.type || 'text'}" value="${esc(f.value ?? '')}" ${f.min != null ? 'min="' + f.min + '"' : ''} ${f.max != null ? 'max="' + f.max + '"' : ''} ${f.required ? 'required' : ''} ${f.placeholder ? 'placeholder="' + esc(f.placeholder) + '"' : ''} ${f.dir ? 'dir="' + f.dir + '"' : ''}>${f.note ? h`<span class="small muted">${f.note}</span>` : ''}</label>`).join('')}
       <div class="row"><button class="primary" value="ok">${esc(okText)}</button><button value="cancel" formnovalidate>ביטול</button></div></form>`;
     document.body.appendChild(d);
     $$('[data-pick-search]', d).forEach((inp) => {
       const sel = $('[data-pick="' + inp.dataset.pickSearch + '"]', d);
+      // the list holds only the matching options (Safari ignores hidden options in a list)
+      const all = Array.from(sel.options);
+      const count = $('[data-pick-count="' + inp.dataset.pickSearch + '"]', d);
       inp.oninput = () => {
         const q = inp.value.trim().toLowerCase();
-        let first = null;
-        Array.from(sel.options).forEach((o) => {
-          const hit = !q || !o.value || o.text.toLowerCase().includes(q) || o.value.toLowerCase().includes(q);
-          o.hidden = !hit;
-          if (hit && o.value && !first) first = o;
-        });
-        if (q && first && (!sel.value || sel.options[sel.selectedIndex].hidden)) first.selected = true;
+        const keep = sel.value;
+        const hits = all.filter((o) => !q || !o.value || o.text.toLowerCase().includes(q) || o.value.toLowerCase().includes(q));
+        sel.replaceChildren(...hits);
+        const still = hits.find((o) => o.value === keep);
+        const first = hits.find((o) => o.value);
+        if (still && (keep || !q || !first)) still.selected = true;
+        else if (first) first.selected = true;
+        if (count) count.textContent = q ? (hits.length - 1) + ' נמצאו מתוך ' + (all.length - 1) : count.dataset.all;
       };
-      inp.onkeydown = (e) => { if (e.key === 'Enter') e.preventDefault(); };
+      inp.onkeydown = (e) => {
+        if (e.key === 'Enter') e.preventDefault();
+        if (e.key === 'ArrowDown') { e.preventDefault(); sel.focus(); }
+      };
     });
     d.addEventListener('close', () => {
       const out = d.returnValue === 'ok' ? Object.fromEntries(new FormData(d.querySelector('form'))) : null;

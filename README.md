@@ -5,7 +5,7 @@ that are managed in NovaStar Vnnox. Each screen shows our web player full screen
 "Webpage" widget.
 
 - `player/`: the web player (plain ES5 for the Chrome 73 WebView in LCB2K players). Clock-synced rotation, offline cache, proof of play and heartbeat. Demo without a server: `player/?demo=1&debug=1`.
-- `admin/`: the management pages (Hebrew, right to left): groups, screens, slots, creatives, screen status. Heavy videos are compressed in the browser with ffmpeg.wasm (`admin/compress.js`, `admin/vendor/` = @ffmpeg/ffmpeg 0.12.15 + @ffmpeg/util 0.12.2, MIT; core loaded from jsdelivr).
+- `admin/`: the management pages (Hebrew, right to left): groups, screens, slots, creatives, screen status. The bank keeps each original; for every playlist size a fitted file is made in the browser (images with a canvas, videos with ffmpeg.wasm: playlist shape, at most 1440x810 worth of pixels, 25 fps, no sound) (`admin/compress.js`, `admin/vendor/` = @ffmpeg/ffmpeg 0.12.15 + @ffmpeg/util 0.12.2, MIT; core loaded from jsdelivr).
 - `db/schema.sql`: the Supabase database, access rules and player functions.
 - `config.js`: Supabase URL and anon key, shared by the player and the admin pages.
 - `SETUP.md`: setup steps (Hebrew).

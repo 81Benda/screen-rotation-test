@@ -10,16 +10,14 @@
 // - What to show is computed from the clock: slot number = time / slot length. All screens
 //   in a group get the same schedule and the same server-corrected clock, so they show the
 //   same creative at the same moment, even right after the page is reloaded.
-// - Each creative shown is logged (proof of play) and sent with a heartbeat every minute.
-//   With no internet the log keeps the last 48 hours; if older plays have to be dropped, the
-//   dropped time range is reported, so the server counts it as "unknown" and not as black.
+// - Every minute a heartbeat reports what the screen is doing (no log of each play).
 //
 // URL: player/?s=<screen key>      demo without server: player/?demo=1
 // Extra: &debug=1 shows an info overlay, &dur=12 sets the demo images' seconds (demo only).
 (function () {
   'use strict';
 
-  var VERSION = 'p1.11';
+  var VERSION = 'p1.14';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -97,6 +95,33 @@
     dayMemoMin = minute; dayMemo = y + '-' + m + '-' + d;
     return dayMemo;
   }
+  // Israel date and time to the minute ("2026-12-19 08:30"), for creatives' start and end times.
+  var timeFmt = null;
+  try { timeFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }); } catch (e) {}
+  var minMemoMin = -1, minMemo = '';
+  function minStr(ms) {
+    var minute = Math.floor(ms / 60000);
+    if (minute === minMemoMin) return minMemo;
+    var hh, mm;
+    if (timeFmt && timeFmt.formatToParts) {
+      var parts = timeFmt.formatToParts(new Date(ms));
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].type === 'hour') hh = parts[i].value;
+        else if (parts[i].type === 'minute') mm = parts[i].value;
+      }
+    }
+    if (!hh) { var dt = new Date(ms); hh = z(dt.getHours()); mm = z(dt.getMinutes()); }
+    if (hh === '24') hh = '00';
+    minMemoMin = minute; minMemo = dayStr(ms) + ' ' + hh + ':' + mm;
+    return minMemo;
+  }
+  // Is a creative on at this Israel minute? From its start date and time (00:00 when not set) to
+  // the end of its end date and time's minute (23:59 when not set).
+  function isOn(c, at) {
+    if (c.start && c.start + ' ' + (c.start_time || '00:00') > at) return false;
+    if (c.end && c.end + ' ' + (c.end_time || '23:59') < at) return false;
+    return true;
+  }
 
   // ---------------------------------------------------------------- schedule
   var sched = null, schedJson = '', schedVer = 0, schedOkAt = parseInt(lsGet('sched_at'), 10) || 0, schedError = '';
@@ -130,7 +155,7 @@
 
   function setSchedule(s, json) {
     sched = s; schedJson = json; schedVer++;
-    actMemoKey = '';
+    minCycKey = ''; cycMemo = {}; cycMemoN = 0;
     // add absolute URLs once
     for (var i = 0; i < s.slots.length; i++) {
       var cs = s.slots[i].creatives || [];
@@ -325,7 +350,7 @@
   // from a fixed point in time, so every screen with the same schedule computes the same
   // thing, even right after a page reload.
   var MAX_CYCLE_LOOPS = 2000;
-  var actMemoKey = '', actMemo = null;
+  var minCycKey = '', minCyc = null, cycMemo = {}, cycMemoN = 0;
   function gcd(a, b) { while (b) { var t = b; b = a % b; a = t; } return a; }
   function secsMs(c) { return Math.max(1000, Math.round((parseFloat(c.seconds) || 10) * 1000)); }
   function choiceIdx(a, loop) {
@@ -338,21 +363,32 @@
     for (var i = 0; i < act.length; i++) sum += secsMs(act[i].list[choiceIdx(act[i], loop)]);
     return sum;
   }
-  function cycleFor(day) {
-    var key = schedVer + '|' + day;
-    if (key === actMemoKey) return actMemo;
-    var act = [], i, j;
+  // The cycle of the creatives that are on at this minute. It changes when one starts or ends
+  // (a date, or a time of day); every screen of the playlist changes at the same minute.
+  function cycleFor(ms) {
+    var at = minStr(ms), mkey = schedVer + '|' + at;
+    if (mkey === minCycKey) return minCyc;
+    var act = [], ids = [], i, j;
     for (i = 0; i < sched.slots.length; i++) {
       var s = sched.slots[i], list = [], cs = s.creatives || [];
-      for (j = 0; j < cs.length; j++) {
-        var c = cs[j];
-        if (c.start && c.start > day) continue;
-        if (c.end && c.end < day) continue;
-        list.push(c);
-      }
-      if (list.length) act.push({ slot: s, list: list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
+      for (j = 0; j < cs.length; j++) if (isOn(cs[j], at)) list.push(cs[j]);
+      list = exclusiveOnly(list);
+      if (!list.length) continue;
+      act.push({ slot: s, list: list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
+      for (j = 0; j < list.length; j++) ids.push(list[j].id);
+      ids.push('|');
     }
-    var cyc = { act: act, P: 1, D: 0, starts: [0] };
+    var key = schedVer + '|' + ids.join(',');
+    var cyc = cycMemo[key];
+    if (!cyc) {
+      if (++cycMemoN > 8) { cycMemo = {}; cycMemoN = 1; } // keep a few: planAt also looks ahead
+      cyc = cycMemo[key] = buildCycle(act);
+    }
+    minCycKey = mkey; minCyc = cyc;
+    return cyc;
+  }
+  function buildCycle(act) {
+    var i, j, cyc = { act: act, P: 1, D: 0, starts: [0] };
     if (act.length) {
       for (i = 0; i < act.length; i++) {
         var L = act[i].seq ? act[i].seq.length : act[i].list.length;
@@ -360,8 +396,15 @@
       }
       for (j = 0; j < cyc.P; j++) { cyc.D += loopMs(act, j); cyc.starts.push(cyc.D); }
     }
-    actMemoKey = key; actMemo = cyc;
     return cyc;
+  }
+
+  // A creative marked "exclusive" (בלעדי) plays alone in its slot on its dates; when its dates
+  // are over the slot goes back to its usual rotation. Several exclusive ones rotate together.
+  function exclusiveOnly(list) {
+    var ex = [], i;
+    for (i = 0; i < list.length; i++) if (list[i].exclusive) ex.push(list[i]);
+    return ex.length ? ex : list;
   }
 
   // Smooth weighted round robin: weights 2:1 give A,B,A,A,B,A... spread out, not in blocks.
@@ -380,7 +423,7 @@
   // What should be on screen at time ms (server clock).
   function planAt(ms) {
     if (!sched || !sched.group) return null;
-    var cyc = cycleFor(dayStr(ms));
+    var cyc = cycleFor(ms);
     if (!cyc.act.length) return { empty: true };
     var g = Math.floor(ms / cyc.D), r = ms - g * cyc.D;
     // which loop of the cycle (binary search in the loop start times)
@@ -412,7 +455,6 @@
   var curKey = null, curItem = null, waitingChoice = false;
   var frontImg = imgs[0].className.indexOf('on') >= 0 ? 0 : -1; // index of the visible <img> (index.html may already show the last picture)
   var vidShown = false, pendingVid = false, pendingSince = 0, playToken = 0;
-  var playStart = 0, playItem = null; // for proof of play
   var firstPicMs = window.__bootPic ? window.__bootPicMs : 0;
   var stuckTotal = 0, consecStuck = 0, kicked = false, lastVT = -1, frozenTicks = 0;
 
@@ -468,27 +510,6 @@
     }
   }
 
-  var bootPlayDone = false;
-  function startPlay(item) {
-    endPlay();
-    // The last picture that index.html put back on screen while the page loaded also counts as
-    // shown (slot and creative unknown), so a page reload is not counted as a black gap.
-    if (!bootPlayDone) {
-      bootPlayDone = true;
-      if (window.__bootPic && window.__navStart) {
-        var from = window.__navStart + (window.__bootPicMs || 0) + clockOffset, s = Math.round((now() - from) / 100) / 10;
-        if (s >= 0.5 && s < 600) recordPlay(null, null, from, s);
-      }
-    }
-    playItem = item; playStart = now();
-  }
-  function endPlay() {
-    if (!playItem) return;
-    var s = Math.round((now() - playStart) / 100) / 10;
-    if (s >= 0.5) recordPlay(playItem.slot, playItem.creative, playStart, s);
-    playItem = null;
-  }
-
   function startSlot(p) {
     var c = readyChoice(p);
     if (!c) {
@@ -509,7 +530,6 @@
         if (token !== playToken) return;
         if (!o) { log('image not in cache: ' + c.name, true); waitingChoice = true; return; }
         showImage(o, token, function () {
-          startPlay(item);
           lsSet('lastpic', c.url);
           if (prev && prev.kind === 'video') setTimeout(function () { if (curItem === item) stopVideo(); }, FADE_MS + 50);
         });
@@ -529,7 +549,7 @@
       if (c.posterUrl && ready[c.posterUrl]) {
         getBlobUrl(c.posterUrl, function (po) {
           if (token !== playToken) return;
-          if (po) showImage(po, token, function () { startPlay(item); lsSet('lastpic', c.posterUrl); loadIt(); }, loadIt);
+          if (po) showImage(po, token, function () { lsSet('lastpic', c.posterUrl); loadIt(); }, loadIt);
           else loadIt();
         });
       } else loadIt();
@@ -586,7 +606,6 @@
       pendingVid = false; consecStuck = 0;
       setVisible(-1, true);
       openVStat();
-      if (!playItem || playItem.key !== curItem.key) startPlay(curItem);
       var ms = new Date().getTime() - pendingSince;
       if (ms > 1500) log('video on screen after ' + ms + 'ms');
     }
@@ -656,7 +675,6 @@
       var last = parseInt(lsGet('selfreload'), 10) || 0;
       if (consecStuck >= 2 && new Date().getTime() - last > 300000) {
         lsSet('selfreload', String(new Date().getTime()));
-        endPlay(); savePlays();
         log('reloading page to recover', true);
         setTimeout(function () { location.reload(); }, 200);
         return;
@@ -707,10 +725,10 @@
       else showMessage(schedError ? 'Waiting for schedule: ' + schedError : 'Waiting for schedule...');
     } else if (p.empty) {
       showMessage(DEBUG ? 'No active content' : '');
-      if (curItem) { endPlay(); stopVideo(); setVisible(-1, false); curItem = null; curKey = null; }
+      if (curItem) { stopVideo(); setVisible(-1, false); curItem = null; curKey = null; }
     } else {
       showMessage('');
-      if (p.key !== curKey) { curKey = p.key; endPlay(); startSlot(p); }
+      if (p.key !== curKey) { curKey = p.key; startSlot(p); }
       else if (waitingChoice) startSlot(p);
       prepareNext(p);
     }
@@ -722,45 +740,9 @@
     if (DEBUG) render(p);
   }
 
-  // ---------------------------------------------------------------- proof of play + heartbeat
-  // Kept compact in localStorage: ids once in a list, each play as [slot index, creative index, start ms, seconds].
-  // 48 hours of 10-second creatives (about 17,000 plays) take about 0.5MB.
-  var PLAYS_KEEP_MS = 48 * 3600 * 1000, PLAYS_MAX = 40000;
-  var plays = loadPlays(), playsLost = lsJson('plays_lost');
-  function loadPlays() {
-    var o = lsJson('plays'), out = [], i, r;
-    if (!o) return out;
-    if (o.length !== undefined) { // before p1.2: [{slot, creative, t, s}, ...]
-      for (i = 0; i < o.length; i++) if (o[i] && o[i].t) out.push([o[i].slot || null, o[i].creative || null, o[i].t, o[i].s]);
-      return out;
-    }
-    for (i = 0; i < (o.rows || []).length; i++) {
-      r = o.rows[i];
-      out.push([r[0] < 0 ? null : o.ids[r[0]], r[1] < 0 ? null : o.ids[r[1]], r[2], r[3]]);
-    }
-    return out;
-  }
-  function savePlays() {
-    var ids = [], at = {}, rows = [], i, p;
-    function idx(id) { if (!id) return -1; if (!(id in at)) { at[id] = ids.length; ids.push(id); } return at[id]; }
-    for (i = 0; i < plays.length; i++) { p = plays[i]; rows.push([idx(p[0]), idx(p[1]), p[2], p[3]]); }
-    lsSet('plays', JSON.stringify({ ids: ids, rows: rows }));
-  }
-  function recordPlay(slot, creative, t, s) {
-    plays.push([slot || null, creative || null, Math.round(t), Math.round(s * 10) / 10]);
-    var cut = 0, oldest = now() - PLAYS_KEEP_MS;
-    while (cut < plays.length && (plays[cut][2] < oldest || plays.length - cut > PLAYS_MAX)) cut++;
-    if (cut) {
-      var from = plays[0][2], last = plays[cut - 1], to = last[2] + Math.round((last[3] || 0) * 1000);
-      if (playsLost) { from = Math.min(from, playsLost.from); to = Math.max(to, playsLost.to); }
-      playsLost = { from: from, to: to, n: (playsLost ? playsLost.n : 0) + cut };
-      lsSet('plays_lost', JSON.stringify(playsLost));
-      plays.splice(0, cut);
-      if (hbBusy) cutWhileSending += cut;
-      log('proof of play: dropped ' + cut + ' old plays (no connection for too long)', true);
-    }
-    savePlays();
-  }
+  // ---------------------------------------------------------------- heartbeat
+  // Before p1.12 the player kept a log of every play (proof of play); clear what is left of it.
+  try { localStorage.removeItem(LS + 'plays'); localStorage.removeItem(LS + 'plays_lost'); } catch (e) {}
 
   var mcMemo = null, mcAt = 0;
   function mediaCounts() {
@@ -848,28 +830,19 @@
       video_size: fps.w ? fps.w + 'x' + fps.h : null,
       videos: vstats,
       boot_ms: firstPicMs,
-      pending_plays: plays.length,
-      plays_lost: playsLost, // {from, to: epoch ms, n}: plays dropped before they could be sent
       window: window.innerWidth + 'x' + window.innerHeight,
       ua: navigator.userAgent
     };
   }
 
-  var hbBusy = false, cutWhileSending = 0;
+  var hbBusy = false;
   function heartbeat() {
     if (DEMO || hbBusy || !KEY || !CFG.supabaseUrl) return;
-    hbBusy = true; cutWhileSending = 0;
-    var batch = plays.slice(0, 2000), sent = [], lostSent = playsLost, i, p;
-    for (i = 0; i < batch.length; i++) { p = batch[i]; sent.push({ slot: p[0], creative: p[1], t: p[2], s: p[3] }); }
-    rpc('player_heartbeat', { p_key: KEY, p_status: statusObj(), p_plays: sent }, function (err, data, sentAt, gotAt) {
+    hbBusy = true;
+    rpc('player_heartbeat', { p_key: KEY, p_status: statusObj() }, function (err, data, sentAt, gotAt) {
       hbBusy = false;
       if (err || !data || data.error) return;
       learnClock(data.server_time, sentAt, gotAt);
-      // plays recorded while waiting were pushed at the end, so the first ones are the ones sent
-      // (less any of them that were dropped meanwhile to stay within 48 hours)
-      plays.splice(0, Math.max(0, batch.length - cutWhileSending));
-      savePlays();
-      if (lostSent && playsLost === lostSent) { playsLost = null; lsSet('plays_lost', 'null'); }
     });
   }
 
@@ -889,8 +862,7 @@
         'planned: ' + p.creative.name + '  showing: ' + (curItem ? curItem.name : '-') + (pendingVid ? ' (video loading)' : '') +
         (waitingChoice ? ' (waiting for download)' : '') + '\n';
     } else html += (p && p.empty ? 'no active content\n' : 'no schedule\n');
-    html += 'media ' + mc.ready + '/' + mc.total + ' downloaded' + (downloading ? ' (downloading, ' + queue.length + ' queued)' : '') +
-      '  plays to send ' + plays.length + '\n' +
+    html += 'media ' + mc.ready + '/' + mc.total + ' downloaded' + (downloading ? ' (downloading, ' + queue.length + ' queued)' : '') + '\n' +
       'video ' + (fps.w ? fps.w + 'x' + fps.h + ' ' : '') + 'fps ' + (fps.now === null ? '-' : fps.now) + ' (worst ' + (fps.worst === null ? '-' : fps.worst) + ', dropped ' + fps.dropped + ')' +
       '  first picture ' + (firstPicMs ? firstPicMs + 'ms' : '-') + (window.__bootPic ? ' (boot pic)' : '') + '\n' +
       'video t=' + vid.currentTime.toFixed(1) + ' ready=' + vid.readyState + ' paused=' + vid.paused + ' stuck=' + stuckTotal +
@@ -914,7 +886,6 @@
   } else swState = 'unsupported';
   window.addEventListener('online', function () { log('network online'); fetchSchedule(); }, false);
   window.addEventListener('offline', function () { log('network offline', true); }, false);
-  window.addEventListener('pagehide', function () { endPlay(); savePlays(); }, false);
 
   // ---------------------------------------------------------------- start
   log('start ' + VERSION + ', page load #' + loads);
@@ -928,5 +899,5 @@
   setInterval(heartbeat, 60000);
 
   // test hook (used by automated tests only)
-  window.__player = { planAt: planAt, now: now, status: function () { return statusObj(); }, state: function () { return { cur: curItem, pendingVid: pendingVid, vidShown: vidShown, frontImg: frontImg, plays: plays.length, ready: ready }; } };
+  window.__player = { planAt: planAt, now: now, status: function () { return statusObj(); }, state: function () { return { cur: curItem, pendingVid: pendingVid, vidShown: vidShown, frontImg: frontImg, ready: ready }; } };
 })();

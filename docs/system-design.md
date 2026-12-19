@@ -167,7 +167,7 @@ alert_settings (שורה אחת)
 | `player_heartbeat(p_key, p_status)` | נגן, כל דקה | כמו למעלה | מעדכן `last_seen` ו-`last_status`. מחזיר `{ok, server_time}`. `p_plays` של נגנים ישנים מתקבל ונזרק |
 | PostgREST (`/rest/v1/*`) | ממשק הניהול | JWT + RLS: `is_admin()` לכתיבה, `my_group_ids()` לקריאה של מנהל לקוח | טבלאות ישירות |
 | `save_alert_settings(...)` | דף התראות | בודק `is_admin()`, שגיאת הרשאה ברורה | שורה אחת |
-| Edge Function `vnnox-status` | ממשק (מנהל או מנהל לקוח), pg_cron (service role) | המפתחות של Vnnox רק בשרת. חתימה: SHA-256 של AppSecret+Nonce+CurTime | `POST /v2/player/current/online-status` לפי `playerSns`, 100 בכל בקשה. מחזיר `{checked, online, offline, missing}` |
+| Edge Function `vnnox-status` | ממשק (מנהל או מנהל לקוח), pg_cron (service role) | המפתחות של Vnnox רק בשרת. חתימה: SHA-256 של AppSecret+Nonce+CurTime | `GET /v2/player/list` בדפים של 100 (כל הנגנים בחשבון), התאמה למסכים לפי SN. מחזיר `{checked, online, offline, missing}`. `{action:'list'}` (מנהל בלבד) מחזיר את רשימת הנגנים לבחירה בטופס המסך |
 | Edge Function `whatsapp-send` | חלון "מסכים ללא תקשורת" | מנהל מערכת בלבד. המפתח של Meta רק בשרת | `{screen_ids}` → הודעת תבנית לכל מסך ומספר. מחזיר `{sent, failed, results}` |
 | Edge Function `admin-users` | דף משתמשים | בודק שהקורא מנהל, ואז משתמש ב-service role | `create / update / password / block / delete` |
 | Storage `media` | נגן (קריאה), מנהל (כתיבה) | קריאה ציבורית לפי שם אקראי; כתיבה רק ל-`is_admin()` | `bank/<uuid>.<ext>`, `cacheControl` שנה |

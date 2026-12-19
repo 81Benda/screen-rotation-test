@@ -141,6 +141,15 @@ const SCREEN_COLS = 'id,group_id,name,last_seen,vnnox_sn,vnnox_online,vnnox_last
 // Asks the Vnnox OpenAPI for the players' status (Edge Function vnnox-status), at most once a
 // minute. Not set up yet (no keys, or the function is not deployed) = keep the heartbeat.
 let vnnoxAt = 0, vnnoxOff = false;
+// Every Vnnox player of the account (system admins), for picking a screen's serial number. [] = not set up.
+async function vnnoxPlayers() {
+  if (vnnoxOff) return [];
+  try {
+    const { data, error } = await db.functions.invoke('vnnox-status', { body: { action: 'list' } });
+    if (error) { const st = error.context && error.context.status; if (st === 501 || st === 404) vnnoxOff = true; return []; }
+    return (data && data.players) || [];
+  } catch (e) { return []; }
+}
 async function refreshVnnox() {
   if (vnnoxOff || Date.now() - vnnoxAt < 60000) return;
   vnnoxAt = Date.now();
@@ -218,7 +227,7 @@ function formDialog(title, fields, okText = 'שמירה', intro = '') {
     d.innerHTML = h`<form method="dialog"><h2 style="margin:0">${esc(title)}</h2>${intro ? h`<div class="small muted">${intro}</div>` : ''}
       ${fields.map((f) => f.type === 'select'
         ? h`<label class="f">${esc(f.label)}<select name="${f.name}">${f.options.map(([v, l]) => h`<option value="${esc(v)}" ${String(v) === String(f.value) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`
-        : h`<label class="f">${esc(f.label)}<input name="${f.name}" type="${f.type || 'text'}" value="${esc(f.value ?? '')}" ${f.min != null ? 'min="' + f.min + '"' : ''} ${f.max != null ? 'max="' + f.max + '"' : ''} ${f.required ? 'required' : ''} ${f.placeholder ? 'placeholder="' + esc(f.placeholder) + '"' : ''}></label>`).join('')}
+        : h`<label class="f">${esc(f.label)}<input name="${f.name}" type="${f.type || 'text'}" value="${esc(f.value ?? '')}" ${f.min != null ? 'min="' + f.min + '"' : ''} ${f.max != null ? 'max="' + f.max + '"' : ''} ${f.required ? 'required' : ''} ${f.placeholder ? 'placeholder="' + esc(f.placeholder) + '"' : ''} ${f.datalist ? 'list="dl-' + f.name + '" autocomplete="off"' : ''} ${f.dir ? 'dir="' + f.dir + '"' : ''}>${f.datalist ? h`<datalist id="dl-${f.name}">${f.datalist.map(([v, l]) => h`<option value="${esc(v)}">${esc(l)}</option>`).join('')}</datalist>` : ''}</label>`).join('')}
       <div class="row"><button class="primary" value="ok">${esc(okText)}</button><button value="cancel" formnovalidate>ביטול</button></div></form>`;
     document.body.appendChild(d);
     d.addEventListener('close', () => {
@@ -916,17 +925,23 @@ async function groupPage(id) {
   // needs another playlist. The server enforces it too.
   const screenForm = async (title, s) => {
     const fixed = sizeOf(group);
+    const players = await vnnoxPlayers();
     const f = await formDialog(title, [
       { name: 'name', label: 'שם המסך', value: s.name || '', required: true },
       { name: 'vnnox_name', label: 'שם הנגן ב-Vnnox (לא חובה)', value: s.vnnox_name || '' },
-      { name: 'vnnox_sn', label: 'מספר סידורי (SN) של הנגן ב-Vnnox: ממנו נלקח מצב התקשורת', value: s.vnnox_sn || '', placeholder: 'לא חובה' },
+      { name: 'vnnox_sn', label: 'מספר סידורי (SN) של הנגן ב-Vnnox: ממנו נלקח מצב התקשורת', value: s.vnnox_sn || '', dir: 'ltr',
+        placeholder: players.length ? 'הקלד שם או מספר, ובחר מהרשימה' : 'לא חובה',
+        datalist: players.map((p) => [p.sn, p.name + ' · ' + p.product + (p.online ? '' : ' · ללא תקשורת')]) },
       ...(fixed ? [] : [
         { name: 'width', label: 'רוחב (פיקסלים)', type: 'number', value: s.width || '', min: 1, max: 20000 },
         { name: 'height', label: 'גובה (פיקסלים)', type: 'number', value: s.height || '', min: 1, max: 20000 }]),
       ...(s.id ? [{ name: 'newkey', label: 'כתובת נגן חדשה (אם הכתובת דלפה)', type: 'select', value: 'no', options: [['no', 'להשאיר'], ['yes', 'ליצור כתובת חדשה (צריך לעדכן ב-Vnnox)']] }] : []),
     ], 'שמירה', fixed ? 'גודל המסך: ' + dims(group.width, group.height) + ', כמו הרשימה. למסך בגודל אחר צריך רשימה אחרת.' : '');
     if (!f) return null;
-    const row = { name: f.name, vnnox_name: f.vnnox_name || null, vnnox_sn: (f.vnnox_sn || '').trim() || null,
+    const sn = (f.vnnox_sn || '').trim();
+    const pl = sn && players.find((p) => p.sn.toLowerCase() === sn.toLowerCase());
+    if (sn && players.length && !pl) { toast('המספר הסידורי ' + sn + ' לא נמצא ב-Vnnox. בחר נגן מהרשימה', 6000); return null; }
+    const row = { name: f.name, vnnox_name: f.vnnox_name || (pl ? pl.name : null), vnnox_sn: pl ? pl.sn : sn || null,
       width: fixed ? group.width : +f.width || null, height: fixed ? group.height : +f.height || null };
     if (f.newkey === 'yes') row.player_key = uuid().replace(/-/g, '');
     return row;

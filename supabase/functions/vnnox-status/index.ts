@@ -9,9 +9,12 @@
 //
 // Who may call: a signed-in system admin or sales manager, or the server itself with the
 // service role key (pg_cron).
-// Answer: {ok, checked, online, offline, missing: [sn not found in VNNOX]} or {error}.
+// POST body {} (refresh): answer {ok, checked, online, offline, missing: [sn not found in VNNOX]}.
+// POST body {"action": "list"} (system admins): every player of the account, for picking a
+// screen's serial number: {ok, players: [{sn, name, product, online, lastOnline}]}.
+// On failure: {error}.
 import { createClient } from 'npm:@supabase/supabase-js@2';
-import { fetchStatus } from './vnnox.ts';
+import { listPlayers, snKey } from './vnnox.ts';
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -27,6 +30,8 @@ Deno.serve(async (req) => {
     const url = Deno.env.get('SUPABASE_URL')!;
     const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
     const auth = req.headers.get('Authorization') ?? '';
+    const b = await req.json().catch(() => ({}));
+    let role = 'server';
     if (auth !== `Bearer ${serviceKey}`) {
       const caller = createClient(url, Deno.env.get('SUPABASE_ANON_KEY')!, {
         global: { headers: { Authorization: auth } }, auth: { persistSession: false },
@@ -35,24 +40,31 @@ Deno.serve(async (req) => {
       if (!me?.user) return json({ error: 'אין הרשאה' }, 403);
       const { data: p } = await caller.from('profiles').select('role,blocked').eq('user_id', me.user.id).maybeSingle();
       if (!p || p.blocked || !['admin', 'sales'].includes(p.role)) return json({ error: 'אין הרשאה' }, 403);
+      role = p.role;
     }
 
     const host = (Deno.env.get('VNNOX_HOST') ?? '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
     const key = Deno.env.get('VNNOX_APP_KEY') ?? '', secret = Deno.env.get('VNNOX_APP_SECRET') ?? '';
     if (!host || !key || !secret) return json({ error: 'חסרים פרטי VNNOX (VNNOX_HOST, VNNOX_APP_KEY, VNNOX_APP_SECRET)' }, 501);
 
+    if (b.action === 'list') {
+      if (role !== 'admin') return json({ error: 'אין הרשאה' }, 403);
+      return json({ ok: true, players: await listPlayers(host, key, secret) });
+    }
+
     const db = createClient(url, serviceKey, { auth: { persistSession: false } });
     const { data: screens, error } = await db.from('screens').select('id,vnnox_sn').not('vnnox_sn', 'is', null);
     if (error) throw error;
-    const sns = [...new Set((screens ?? []).map((s) => String(s.vnnox_sn).trim()).filter(Boolean))];
+    const sns = [...new Set((screens ?? []).map((s) => snKey(s.vnnox_sn)).filter(Boolean))];
     if (!sns.length) return json({ ok: true, checked: 0, online: 0, offline: 0, missing: [] });
 
-    const found = new Map((await fetchStatus(host, key, secret, sns)).map((p) => [p.sn.toLowerCase(), p]));
+    // the whole list (3 requests for 283 players), not one request per screen
+    const found = new Map((await listPlayers(host, key, secret)).map((p) => [snKey(p.sn), p]));
     const now = new Date().toISOString();
     let online = 0, offline = 0;
     const missing: string[] = [];
     for (const s of screens ?? []) {
-      const p = found.get(String(s.vnnox_sn).trim().toLowerCase());
+      const p = found.get(snKey(s.vnnox_sn));
       if (!p) { missing.push(s.vnnox_sn); continue; }
       p.online ? online++ : offline++;
       const row: Record<string, unknown> = { vnnox_online: p.online, vnnox_checked_at: now };

@@ -77,7 +77,7 @@
    ```
 3. ב-Supabase: **Edge Functions** > **Secrets**, מוסיפים:
    - `VNNOX_APP_KEY`, `VNNOX_APP_SECRET`: מ-VNNOX, בחשבון הארגון (Open Platform / ניהול אפליקציות).
-   - `VNNOX_HOST`: כתובת ה-OpenAPI של האזור של החשבון, בלי https (למשל `open-eu.vnnox.com` או `open-us.vnnox.com`).
+   - `VNNOX_HOST`: כתובת ה-OpenAPI של האזור של החשבון, בלי https (לחשבון באירופה, שנכנסים אליו דרך eu.vnnox.com: `open-eu.vnnox.com`. נבדק מול החשבון האמיתי).
    - `WHATSAPP_TOKEN`: מפתח קבוע של משתמש מערכת ב-Meta Business, עם הרשאת `whatsapp_business_messaging`.
    - `WHATSAPP_PHONE_ID`: ה-Phone number ID של מספר השולח (WhatsApp Manager > API Setup).
 4. ב-WhatsApp Manager יוצרים תבנית (קטגוריה Utility), למשל `screen_offline`, שבגוף שלה 3 משתנים: `{{1}}` שם המסך, `{{2}}` רשימת הניגון, `{{3}}` ממתי ללא תקשורת. אחרי שהיא מאושרת, כותבים את השם והשפה בדף **התראות**, עם מספרי הוואטסאפ.

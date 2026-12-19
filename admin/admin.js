@@ -7,7 +7,7 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.19 · 19.12.2026';
+const ADMIN_VERSION = '1.20 · 19.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -1425,6 +1425,172 @@ async function statusPage(params) {
   $('#gf').onchange = (e) => { location.hash = '#/status' + (e.target.value ? '?g=' + e.target.value : ''); };
 }
 
+// ------------------------------------------------------------------ Vnnox players (admins)
+// Every player of the Vnnox account, and the playlist each one plays. Picking players and a
+// playlist makes them screens of that playlist (or moves them there); a player is a screen of
+// one playlist at a time. After that, its player URL goes into its Webpage widget in Vnnox.
+async function playersPage() {
+  app.innerHTML = '<p class="muted">טוען את הנגנים מ-Vnnox...</p>';
+  const [pl, g, s] = await Promise.all([vnnoxPlayers(),
+    db.from('groups').select('id,name,width,height').order('name'),
+    db.from('screens').select('id,name,group_id,vnnox_sn,vnnox_name,player_key').order('name')]);
+  if (fail(g.error || s.error, 'טעינה')) return;
+  const players = pl.players;
+  const groups = Object.fromEntries(g.data.map((x) => [x.id, x]));
+  const bySn = new Map(s.data.filter((x) => x.vnnox_sn).map((x) => [x.vnnox_sn.trim().toLowerCase(), x]));
+  const screenOf = (p) => bySn.get(p.sn.toLowerCase()) || null;
+  const noSn = s.data.filter((x) => !x.vnnox_sn);
+  const assignedN = players.filter(screenOf).length;
+  const onN = players.filter((p) => p.online).length;
+  const picked = new Set();
+  const f = { q: '', show: 'all', g: '', on: '' };
+
+  app.innerHTML = h`<div class="row"><h1>נגנים ב-Vnnox</h1><span class="spacer"></span>
+      <span class="chip"><span class="dot ${onN === players.length ? 'ok' : 'warn'}"></span>${onN}/${players.length} מחוברים</span>
+      <span class="chip">${assignedN} משויכים לרשימות</span><button id="refresh">${ICON.refresh}רענון</button></div>
+    <p class="small muted">כל הנגנים בחשבון Vnnox. מסמנים נגנים, בוחרים רשימת ניגון ולוחצים "שיוך לרשימה": כל נגן נהיה מסך ברשימה (או עובר אליה, אם כבר היה ברשימה אחרת). אחרי השיוך מעתיקים את כתובת הנגן לווידג'ט Webpage שלו ב-Vnnox.</p>
+    ${pl.error && !players.length ? h`<div class="card"><b>לא ניתן לטעון את הנגנים מ-Vnnox.</b><div class="small muted">${esc(pl.error)}</div></div>` : h`
+    <div class="row filters">
+      <input type="search" id="pq" placeholder="חיפוש לפי שם, דגם או מספר סידורי" autocomplete="off">
+      <select id="pshow"><option value="all">כל הנגנים</option><option value="free">לא משויכים</option><option value="used">משויכים</option></select>
+      <select id="pg"><option value="">כל הרשימות</option>${g.data.map((x) => h`<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select>
+      <select id="pon"><option value="">כל המצבים</option><option value="on">מחוברים</option><option value="off">ללא תקשורת</option></select>
+    </div>
+    <div class="row bulk" id="bulk">
+      <b id="pn">לא נבחרו נגנים</b><span class="spacer"></span>
+      <select id="ptarget"><option value="">בחר רשימת ניגון...</option>${g.data.map((x) => h`<option value="${x.id}">${esc(x.name)}${x.width ? ' · ' + dimsText(x.width, x.height) : ''}</option>`).join('')}</select>
+      <button class="primary" id="passign" disabled>שיוך לרשימה</button>
+      <button id="pcopy" disabled>העתקת כתובות נגן</button>
+      <button id="punassign" disabled>ביטול שיוך</button>
+    </div>
+    <div class="tablewrap"><table class="status players"><thead><tr><th><input type="checkbox" id="pall" aria-label="סימון הכול"></th><th>נגן</th><th>דגם</th><th>מספר סידורי</th><th>מצב</th><th>רשימת ניגון</th><th>כתובת נגן</th></tr></thead>
+    <tbody id="prows"></tbody></table></div>
+    ${noSn.length ? h`<p class="small muted">מסכים במערכת שלא משויכים לנגן Vnnox: ${noSn.map((x) => h`<a href="#/group/${x.group_id}">${esc(x.name)}</a>`).join(', ')}. אפשר לשייך אותם בעריכת המסך ברשימה שלו.</p>` : ''}`}`;
+  $('#refresh').onclick = route;
+  if (!players.length) return;
+
+  const visible = () => players.filter((p) => {
+    const sc = screenOf(p);
+    if (f.show === 'free' && sc) return false;
+    if (f.show === 'used' && !sc) return false;
+    if (f.g && (!sc || sc.group_id !== f.g)) return false;
+    if (f.on === 'on' && !p.online) return false;
+    if (f.on === 'off' && p.online) return false;
+    if (!f.q) return true;
+    return [p.name, p.product, p.sn, sc && sc.name, sc && groups[sc.group_id] && groups[sc.group_id].name]
+      .some((t) => t && String(t).toLowerCase().includes(f.q));
+  });
+  const state = (p) => (p.online ? h`<span class="dot ok"></span>מחובר`
+    : h`<span class="dot bad"></span>ללא תקשורת${p.lastOnline ? h`<div class="meta">${fmtAgo(Date.now() - new Date(p.lastOnline).getTime())} · מאז ${fmtDateTime(p.lastOnline)}</div>` : ''}`);
+  const draw = () => {
+    const list = visible();
+    $('#prows').innerHTML = list.map((p) => {
+      const sc = screenOf(p), grp = sc && groups[sc.group_id];
+      return h`<tr data-sn="${esc(p.sn)}"><td><input type="checkbox" data-pick-sn ${picked.has(p.sn) ? 'checked' : ''} aria-label="${esc(p.name)}"></td>
+        <td data-l="נגן"><b>${esc(p.name)}</b>${sc && sc.name !== p.name ? h`<div class="meta">במערכת: ${esc(sc.name)}</div>` : ''}</td>
+        <td data-l="דגם" class="small">${esc(p.product)}</td>
+        <td data-l="מספר סידורי" class="small" dir="ltr">${esc(p.sn)}</td>
+        <td data-l="מצב" class="small">${state(p)}</td>
+        <td data-l="רשימת ניגון">${grp ? h`<a href="#/group/${grp.id}">${esc(grp.name)}</a>` : h`<span class="muted small">לא משויך</span>`}</td>
+        <td data-l="כתובת נגן">${sc ? h`<button class="link small" data-copy="${esc(sc.player_key)}">${ICON.copy || ''}העתקה</button>` : ''}</td></tr>`;
+    }).join('') || '<tr><td colspan="7" class="muted">אין נגנים שמתאימים לסינון.</td></tr>';
+    $$('[data-pick-sn]').forEach((cb) => {
+      cb.onchange = () => { const sn = cb.closest('tr').dataset.sn; if (cb.checked) picked.add(sn); else picked.delete(sn); bar(); };
+    });
+    $$('[data-copy]').forEach((b) => {
+      b.onclick = async () => {
+        const url = playerUrl(b.dataset.copy);
+        try { await navigator.clipboard.writeText(url); toast('הכתובת הועתקה. הדבק אותה בווידג\'ט Webpage של הנגן ב-Vnnox'); }
+        catch (e) { window.prompt('העתק את הכתובת:', url); }
+      };
+    });
+    const all = $('#pall');
+    all.checked = list.length > 0 && list.every((p) => picked.has(p.sn));
+    all.indeterminate = !all.checked && list.some((p) => picked.has(p.sn));
+    all.onchange = () => { list.forEach((p) => (all.checked ? picked.add(p.sn) : picked.delete(p.sn))); draw(); bar(); };
+  };
+  const sel = () => players.filter((p) => picked.has(p.sn));
+  const bar = () => {
+    const n = picked.size, used = sel().filter(screenOf).length;
+    $('#pn').textContent = n ? 'נבחרו ' + n + ' נגנים' + (used ? ' (' + used + ' כבר משויכים)' : '') : 'לא נבחרו נגנים';
+    $('#passign').disabled = !n || !$('#ptarget').value;
+    $('#pcopy').disabled = !used;
+    $('#punassign').disabled = !used;
+  };
+  $('#pq').oninput = (e) => { f.q = e.target.value.trim().toLowerCase(); draw(); };
+  $('#pshow').onchange = (e) => { f.show = e.target.value; draw(); };
+  $('#pg').onchange = (e) => { f.g = e.target.value; draw(); };
+  $('#pon').onchange = (e) => { f.on = e.target.value; draw(); };
+  $('#ptarget').onchange = bar;
+
+  $('#passign').onclick = async () => {
+    const grp = groups[$('#ptarget').value];
+    const list = sel();
+    if (!grp || !list.length) return;
+    const moving = list.filter((p) => { const sc = screenOf(p); return sc && sc.group_id !== grp.id; });
+    const fresh = list.filter((p) => !screenOf(p));
+    const same = list.length - moving.length - fresh.length;
+    if (!fresh.length && !moving.length) { toast('כל הנגנים שנבחרו כבר ברשימה "' + grp.name + '"'); return; }
+    const msg = ['לשייך לרשימה "' + grp.name + '"' + (grp.width ? ' (' + dimsText(grp.width, grp.height) + ')' : '') + '?'];
+    const nPl = (n) => (n === 1 ? 'נגן אחד' : n + ' נגנים');
+    if (fresh.length) msg.push(nPl(fresh.length) + (fresh.length === 1 ? ' יתווסף כמסך חדש.' : ' יתווספו כמסכים חדשים.'));
+    if (moving.length) msg.push(nPl(moving.length) + (moving.length === 1 ? ' יעבור' : ' יעברו') + ' מרשימה אחרת: ' + moving.slice(0, 5).map((p) => p.name + ' (מ-' + ((groups[screenOf(p).group_id] || {}).name || '') + ')').join(', ') + (moving.length > 5 ? ' ועוד ' + (moving.length - 5) : '') + '. הרשימה הקודמת תפסיק להתנגן עליהם.');
+    if (same) msg.push(same + ' כבר ברשימה הזו, ונשארים כמו שהם.');
+    if (!(await confirmBox(msg.join('\n')))) return;
+    const b = $('#passign'); b.disabled = true; b.textContent = 'משייך...';
+    const errors = [];
+    const created = [];
+    for (let i = 0; i < fresh.length; i += 100) {
+      const rows = fresh.slice(i, i + 100).map((p) => ({ group_id: grp.id, name: p.name || p.sn, vnnox_sn: p.sn, vnnox_name: p.name || null }));
+      const { data, error } = await db.from('screens').insert(rows).select('id,name,group_id,vnnox_sn,vnnox_name,player_key');
+      if (error) errors.push(error.code === '23505' ? 'אחד הנגנים כבר שייך למסך אחר. רענן את הדף ונסה שוב' : error.message);
+      else created.push(...data);
+    }
+    // a screen takes its new playlist's size (null = the playlist's, in screens_check_size)
+    for (const p of moving) {
+      const { error } = await db.from('screens').update({ group_id: grp.id, width: null, height: null }).eq('id', screenOf(p).id);
+      if (error) errors.push(p.name + ': ' + error.message);
+    }
+    b.textContent = 'שיוך לרשימה';
+    if (errors.length) fail(new Error(errors.slice(0, 3).join(' · ')), 'שיוך');
+    else toast('שויכו ' + (created.length + moving.length) + ' נגנים לרשימה "' + grp.name + '"', 4000);
+    vnnoxAt = 0;
+    if (created.length || moving.length) playlistChanged([grp.id]);
+    if (created.length) await urlsDialog(created, 'מסכים חדשים ברשימה "' + grp.name + '"');
+    route();
+  };
+  $('#pcopy').onclick = () => {
+    const list = sel().map(screenOf).filter(Boolean);
+    if (list.length) urlsDialog(list, 'כתובות נגן');
+  };
+  $('#punassign').onclick = async () => {
+    const list = sel().filter(screenOf);
+    if (!list.length) return;
+    if (!(await confirmBox('לבטל את השיוך של ' + list.length + ' נגנים? המסכים שלהם יימחקו מהמערכת, והנגנים יפסיקו לקבל תוכן ממנה (גם ההיסטוריה שלהם, כמו נפילות, תימחק).'))) return;
+    const ids = list.map((p) => screenOf(p).id);
+    const { error } = await db.from('screens').delete().in('id', ids);
+    if (!fail(error, 'ביטול שיוך')) { toast('השיוך בוטל'); route(); }
+  };
+  draw(); bar();
+}
+
+// The player URLs of screens, to paste into each player's Webpage widget in Vnnox.
+function urlsDialog(screens, title) {
+  const rows = screens.map((x) => [x.vnnox_name || x.name, x.vnnox_sn || '', playerUrl(x.player_key)]);
+  const tsv = rows.map((r) => r.join('\t')).join('\n');
+  return openDialog(h`<h2 style="margin:0">${esc(title)}</h2>
+    <p class="small muted">את הכתובת של כל נגן מדביקים בווידג'ט Webpage שלו ב-Vnnox. "העתקת הכול" מעתיקה טבלה (שם, מספר סידורי, כתובת) שאפשר להדביק ב-Excel.</p>
+    <div class="tablewrap urls"><table><thead><tr><th>נגן</th><th>מספר סידורי</th><th>כתובת נגן</th></tr></thead><tbody>
+    ${rows.map((r) => h`<tr><td>${esc(r[0])}</td><td class="small" dir="ltr">${esc(r[1])}</td><td class="small" dir="ltr"><code>${esc(r[2])}</code></td></tr>`).join('')}</tbody></table></div>
+    <div class="row"><button class="primary" data-a="all">העתקת הכול</button><button data-a="close">סגירה</button></div>`, (d, done) => {
+    $('[data-a=all]', d).onclick = async () => {
+      try { await navigator.clipboard.writeText(tsv); toast('הועתקו ' + rows.length + ' כתובות'); }
+      catch (e) { window.prompt('העתק:', tsv); }
+    };
+    $('[data-a=close]', d).onclick = () => done(null);
+  }, 'wide');
+}
+
 // ------------------------------------------------------------------ alerts (admins)
 // Settings for the WhatsApp alert and the daily email, and the outages the server found.
 // The server checks every 5 minutes (check_outages in db/schema.sql). Sending is not wired yet.
@@ -1670,6 +1836,7 @@ async function route() {
     else if (path.startsWith('#/bank')) await bankPage();
     else if (path.startsWith('#/users')) await usersPage();
     else if (path.startsWith('#/alerts')) await alertsPage();
+    else if (path.startsWith('#/players')) await playersPage();
     else if (path.startsWith('#/status')) {
       await statusPage(params);
       statusTimer = setInterval(() => { if (!document.querySelector('dialog[open]')) statusPage(params); }, 60000);

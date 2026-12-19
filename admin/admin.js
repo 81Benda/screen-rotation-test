@@ -65,7 +65,6 @@ function fmtAgo(ms) {
   if (hrs < 48) return hrs + ' שעות';
   return Math.round(hrs / 24) + ' ימים';
 }
-const fmtSecs = (s) => (s < 90 ? Math.round(s) + ' שנ\'' : fmtAgo(s * 1000));
 
 // ---- playlist size
 const FITS = [['fill', 'מתיחה למידות המסך (ברירת מחדל)'], ['contain', 'שוליים, בלי עיוות'], ['cover', 'מילוי עם חיתוך']];
@@ -934,7 +933,7 @@ async function groupPage(id) {
       if (!fail(error, 'שמירה')) route();
     };
     $('[data-a=delscreen]', tr).onclick = async () => {
-      if (!(await confirmBox(`למחוק את המסך "${s.name}"? הנגן יפסיק לקבל תוכן, וכל ההיסטוריה שלו (הוכחת שידור, סיכומים יומיים ונפילות) תימחק.`))) return;
+      if (!(await confirmBox(`למחוק את המסך "${s.name}"? הנגן יפסיק לקבל תוכן, וכל ההיסטוריה שלו (נפילות) תימחק.`))) return;
       const { error } = await db.from('screens').delete().eq('id', s.id);
       if (!fail(error, 'מחיקה')) route();
     };
@@ -1203,18 +1202,9 @@ async function deleteMedia(items, uses) {
 
 // ------------------------------------------------------------------ screen status
 async function statusPage(params) {
-  const [g, s, gq] = await Promise.all([db.from('groups').select('id,name,width,height').order('name'), db.from('screens').select('*').order('name'), db.rpc('screen_gaps', { p_days: 7 })]);
+  const [g, s] = await Promise.all([db.from('groups').select('id,name,width,height').order('name'), db.from('screens').select('*').order('name')]);
   if (fail(g.error || s.error, 'טעינה')) return;
   const groups = Object.fromEntries(g.data.map((x) => [x.id, x]));
-  // Black-screen gaps from proof of play. Missing (an older database) = no column data, not an error.
-  const gaps = gq.error ? null : Object.fromEntries((gq.data || []).map((x) => [x.screen_id, x]));
-  const gapCell = (x) => {
-    if (!gaps) return '<span class="muted">—</span>';
-    const r = gaps[x.id];
-    if (!r || (!r.gaps && !r.unknown)) return x.last_seen ? '<span class="ok">0</span>' : '';
-    return (r.gaps ? h`<span class="bad">${r.gaps}</span><div class="meta">סה"כ ${fmtSecs(r.gap_seconds)}, הארוך ${fmtSecs(r.longest_seconds)}</div>` : '<span class="ok">0</span>')
-      + (r.unknown ? h`<div class="meta" title="המסך היה מנותק יותר מ-48 שעות, וחלק מרשומות הוכחת השידור לא נשמרו">${r.unknown} לא ידוע</div>` : '');
-  };
   const gf = params.get('g') || '';
   const order = { bad: 0, warn: 1, '': 2, ok: 3 };
   const rows = s.data.filter((x) => !gf || x.group_id === gf).map((x) => ({ ...x, st: screenState(x) }))
@@ -1223,8 +1213,8 @@ async function statusPage(params) {
   app.innerHTML = h`<div class="row"><h1>מצב מסכים</h1><span class="spacer"></span>
       <select id="gf"><option value="">כל רשימות הניגון</option>${g.data.map((x) => h`<option value="${x.id}" ${x.id === gf ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
       <span class="chip"><span class="dot ${rows.length ? (okN === rows.length ? 'ok' : 'warn') : ''}"></span>${okN}/${rows.length} מחוברים</span><button id="refresh">${ICON.refresh}רענון</button></div>
-    <p class="small muted">כל מסך מדווח לבד כל דקה. "ללא תקשורת" = המסך לא דיווח. ייתכן שהוא עדיין מנגן מהזיכרון המקומי, אבל אין לנו דרך לדעת. "חורים" = הפסקות של יותר משנייה בין קריאייטיבים ב-7 הימים האחרונים, לפי הוכחת השידור. היעד: 0.</p>
-    <div class="tablewrap"><table class="status"><thead><tr><th>מסך</th><th>רשימת ניגון</th><th>מצב</th><th>דיווח אחרון</th><th>מציג עכשיו</th><th>סרטון</th><th>גרסה</th><th title="הפסקות של יותר משנייה בין קריאייטיבים, לפי הוכחת השידור">חורים (7 ימים)</th><th>שגיאה אחרונה</th></tr></thead><tbody>
+    <p class="small muted">כל מסך מדווח לבד כל דקה. "ללא תקשורת" = המסך לא דיווח. ייתכן שהוא עדיין מנגן מהזיכרון המקומי, אבל אין לנו דרך לדעת.</p>
+    <div class="tablewrap"><table class="status"><thead><tr><th>מסך</th><th>רשימת ניגון</th><th>מצב</th><th>דיווח אחרון</th><th>מציג עכשיו</th><th>סרטון</th><th>גרסה</th><th>שגיאה אחרונה</th></tr></thead><tbody>
     ${rows.map((x) => {
       const ls = x.last_status || {};
       const grp = groups[x.group_id];
@@ -1236,9 +1226,8 @@ async function statusPage(params) {
         <td data-l="מציג עכשיו" class="small">${ls.showing ? esc((ls.showing.slot || '') + ': ' + ls.showing.creative) : ''}</td>
         <td data-l="סרטון" class="small">${ls.video_fps != null ? esc(ls.video_fps + ' פריימים לשנייה') : ''}</td>
         <td data-l="גרסה" class="small muted">${esc(ls.v || '')}${ls.media ? h`<div>קבצים ${ls.media.ready}/${ls.media.total}</div>` : ''}</td>
-        <td data-l="חורים (7 ימים)" class="small">${gapCell(x)}</td>
         <td data-l="שגיאה אחרונה" class="small">${lastErr ? h`<span class="bad">${esc(lastErr)}</span>` : ''}${ls.errors ? h`<div class="meta">סה"כ ${ls.errors}</div>` : ''}</td></tr>`;
-    }).join('') || '<tr><td colspan="9" class="muted">אין מסכים.</td></tr>'}</tbody></table></div>`;
+    }).join('') || '<tr><td colspan="8" class="muted">אין מסכים.</td></tr>'}</tbody></table></div>`;
   $('#refresh').onclick = route;
   $('#gf').onchange = (e) => { location.hash = '#/status' + (e.target.value ? '?g=' + e.target.value : ''); };
 }

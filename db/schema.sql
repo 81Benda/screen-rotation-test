@@ -64,22 +64,9 @@ create table if not exists public.creatives (
   created_at timestamptz not null default now()
 );
 
--- Proof of play: one row per creative shown on a screen.
-create table if not exists public.plays (
-  id bigserial primary key,
-  screen_id uuid not null references public.screens(id) on delete cascade,
-  slot_id uuid,
-  creative_id uuid,
-  started_at timestamptz not null,
-  seconds numeric,
-  received_at timestamptz not null default now()
-);
-
 create index if not exists screens_group_idx on public.screens(group_id);
 create index if not exists slots_group_idx on public.slots(group_id, position);
 create index if not exists creatives_slot_idx on public.creatives(slot_id);
-create index if not exists plays_screen_time_idx on public.plays(screen_id, started_at);
-create index if not exists plays_creative_time_idx on public.plays(creative_id, started_at);
 
 -- ---------- access rules ----------
 -- Logged-in users (the system operators) can do everything.
@@ -90,12 +77,11 @@ alter table public.groups enable row level security;
 alter table public.screens enable row level security;
 alter table public.slots enable row level security;
 alter table public.creatives enable row level security;
-alter table public.plays enable row level security;
 
 do $$
 declare t text;
 begin
-  foreach t in array array['groups', 'screens', 'slots', 'creatives', 'plays'] loop
+  foreach t in array array['groups', 'screens', 'slots', 'creatives'] loop
     -- (v3 below replaces these with admin / sales-manager rules: don't bring them back)
     if not exists (select 1 from pg_policies where schemaname = 'public' and tablename = t and policyname in ('operators_all', 'admin_all')) then
       execute format('create policy operators_all on public.%I for all to authenticated using (true) with check (true)', t);
@@ -172,9 +158,8 @@ begin
     'server_time', floor(extract(epoch from clock_timestamp()) * 1000));
 end $$;
 
--- Heartbeat: the player reports what it is doing and sends the plays it logged.
--- p_plays: [{"slot": uuid, "creative": uuid, "t": epoch ms, "s": seconds shown}, ...]
--- p_status.plays_lost: {"from": epoch ms, "to": epoch ms, "n": plays} when the player dropped plays.
+-- Heartbeat: the player reports what it is doing (PRD V0.16: no proof of play).
+-- p_plays is still accepted, and ignored, so players from before p1.12 keep working.
 create or replace function public.player_heartbeat(p_key text, p_status jsonb, p_plays jsonb default '[]'::jsonb)
 returns jsonb
 language plpgsql
@@ -183,39 +168,13 @@ set search_path = public
 as $$
 declare
   sid uuid;
-  n int := 0;
 begin
   select id into sid from public.screens where player_key = p_key;
   if sid is null then
     return jsonb_build_object('error', 'unknown screen');
   end if;
-  update public.screens set last_seen = now(), last_status = p_status where id = sid;
-
-  if p_plays is not null and jsonb_typeof(p_plays) = 'array' then
-    insert into public.plays (screen_id, slot_id, creative_id, started_at, seconds)
-    select sid,
-           case when x->>'slot' ~* '^[0-9a-f-]{36}$' then (x->>'slot')::uuid end,
-           case when x->>'creative' ~* '^[0-9a-f-]{36}$' then (x->>'creative')::uuid end,
-           to_timestamp((x->>'t')::double precision / 1000),
-           nullif(x->>'s', '')::numeric
-    from jsonb_array_elements(p_plays) as x
-    where (x->>'t') ~ '^[0-9]+$'
-    limit 5000;
-    get diagnostics n = row_count;
-  end if;
-
-  -- Plays the player had to drop (offline for more than 48 hours): that time is "unknown", not black.
-  -- The table is created further down; on the very first run of this file it does not exist yet.
-  if jsonb_typeof(p_status->'plays_lost') = 'object'
-     and (p_status->'plays_lost'->>'from') ~ '^[0-9]+$' and (p_status->'plays_lost'->>'to') ~ '^[0-9]+$'
-     and to_regclass('public.play_losses') is not null then
-    execute 'insert into public.play_losses (screen_id, lost_from, lost_to, plays) values ($1, $2, $3, $4)'
-    using sid,
-          to_timestamp((p_status->'plays_lost'->>'from')::double precision / 1000),
-          to_timestamp((p_status->'plays_lost'->>'to')::double precision / 1000),
-          case when (p_status->'plays_lost'->>'n') ~ '^[0-9]+$' then (p_status->'plays_lost'->>'n')::int end;
-  end if;
-  return jsonb_build_object('ok', true, 'saved', n,
+  update public.screens set last_seen = now(), last_status = p_status - 'plays_lost' - 'pending_plays' where id = sid;
+  return jsonb_build_object('ok', true,
     'server_time', floor(extract(epoch from clock_timestamp()) * 1000));
 end $$;
 
@@ -388,7 +347,7 @@ do $$
 declare t text;
 begin
   -- admins: everything, on every table
-  foreach t in array array['groups', 'screens', 'slots', 'creatives', 'plays', 'media', 'profiles', 'profile_groups'] loop
+  foreach t in array array['groups', 'screens', 'slots', 'creatives', 'media', 'profiles', 'profile_groups'] loop
     execute format('drop policy if exists operators_all on public.%I', t);
     execute format('drop policy if exists admin_all on public.%I', t);
     execute format('create policy admin_all on public.%I for all to authenticated using (public.is_admin()) with check (public.is_admin())', t);
@@ -418,118 +377,21 @@ create policy media_operators_update on storage.objects for update to authentica
 create policy media_operators_delete on storage.objects for delete to authenticated using (bucket_id = 'media' and public.is_admin());
 create policy media_operators_select on storage.objects for select to authenticated using (bucket_id = 'media' and public.is_admin());
 
--- v4 (PRD v0.6): proof of play kept 30 days, black-screen gaps.
-
-
--- Time ranges in which a player dropped plays before it could send them (it keeps 48 hours
--- with no internet). A gap inside such a range is "unknown", not a black screen.
-create table if not exists public.play_losses (
-  id bigserial primary key,
-  screen_id uuid not null references public.screens(id) on delete cascade,
-  lost_from timestamptz not null,
-  lost_to timestamptz not null,
-  plays int,
-  received_at timestamptz not null default now()
-);
-create index if not exists play_losses_screen_idx on public.play_losses(screen_id, lost_to);
-
--- One row per Israel day, screen, slot and creative, kept for good. The detailed plays are
--- kept 30 days. A missing slot or creative (the picture shown while the page loads) is the zero uuid.
-create table if not exists public.plays_daily (
-  day date not null,
-  screen_id uuid not null references public.screens(id) on delete cascade,
-  slot_id uuid not null,
-  creative_id uuid not null,
-  shows int not null,
-  seconds numeric not null,
-  primary key (day, screen_id, slot_id, creative_id)
-);
-
-alter table public.play_losses enable row level security;
-alter table public.plays_daily enable row level security;
-do $$
-declare t text;
-begin
-  foreach t in array array['play_losses', 'plays_daily'] loop
-    execute format('drop policy if exists admin_all on public.%I', t);
-    execute format('create policy admin_all on public.%I for all to authenticated using (public.is_admin()) with check (public.is_admin())', t);
-  end loop;
-end $$;
-
--- Nightly: plays from before the last p_keep_days whole Israel days move into plays_daily.
--- Delete and summary are one statement, so a play that arrives meanwhile is not lost.
-create or replace function public.prune_plays(p_keep_days int default 30)
-returns int
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  cutoff timestamptz := (date_trunc('day', now() at time zone 'Asia/Jerusalem') - make_interval(days => p_keep_days)) at time zone 'Asia/Jerusalem';
-  n int;
-begin
-  with gone as (
-    delete from public.plays where started_at < cutoff
-    returning screen_id, slot_id, creative_id, started_at, seconds
-  ), sums as (
-    insert into public.plays_daily (day, screen_id, slot_id, creative_id, shows, seconds)
-    select (started_at at time zone 'Asia/Jerusalem')::date, screen_id,
-           coalesce(slot_id, '00000000-0000-0000-0000-000000000000'::uuid),
-           coalesce(creative_id, '00000000-0000-0000-0000-000000000000'::uuid),
-           count(*), coalesce(sum(seconds), 0)
-    from gone
-    group by 1, 2, 3, 4
-    on conflict (day, screen_id, slot_id, creative_id) do update
-      set shows = public.plays_daily.shows + excluded.shows, seconds = public.plays_daily.seconds + excluded.seconds
-    returning shows
-  )
-  select coalesce(sum(shows), 0) into n from sums;
-  delete from public.play_losses where lost_to < cutoff;
-  return n;
-end $$;
-
-revoke all on function public.prune_plays(int) from public, anon, authenticated;
-
--- Black-screen gaps per screen in the last p_days days: a pause of more than p_min_gap seconds
--- between the end of one play and the start of the next. A gap that overlaps a range the player
--- reported as dropped is counted as "unknown" instead. A screen that is off right now shows
--- its gap once it plays again (until then it is "no connection").
-create or replace function public.screen_gaps(p_days int default 7, p_min_gap numeric default 1)
-returns table (screen_id uuid, gaps int, gap_seconds numeric, longest_seconds numeric, unknown int)
-language sql
-stable
-security invoker
-set search_path = public
-as $$
-  with p as (
-    select pl.screen_id, pl.started_at,
-           max(pl.started_at + make_interval(secs => coalesce(pl.seconds, 0)::double precision))
-             over (partition by pl.screen_id order by pl.started_at rows between unbounded preceding and 1 preceding) as prev_end
-    from public.plays pl
-    where pl.started_at >= now() - make_interval(days => p_days)
-  ), g as (
-    select p.screen_id, extract(epoch from p.started_at - p.prev_end) as secs,
-           exists (select 1 from public.play_losses l
-                   where l.screen_id = p.screen_id and l.lost_from <= p.started_at and l.lost_to >= p.prev_end) as lost
-    from p
-    where p.prev_end is not null and p.started_at - p.prev_end > make_interval(secs => p_min_gap::double precision)
-  )
-  select g.screen_id,
-         (count(*) filter (where not g.lost))::int,
-         round(coalesce(sum(g.secs) filter (where not g.lost), 0), 1),
-         round(coalesce(max(g.secs) filter (where not g.lost), 0), 1),
-         (count(*) filter (where g.lost))::int
-  from g
-  group by g.screen_id;
-$$;
-
-revoke all on function public.screen_gaps(int, numeric) from public, anon;
-grant execute on function public.screen_gaps(int, numeric) to authenticated;
-
--- Run the nightly clean-up at 01:17 UTC (03:17 or 04:17 in Israel). Needs the pg_cron extension
--- (Supabase > Database > Extensions). Scheduling again under the same name replaces the job.
+-- v4 (PRD v0.6) kept proof of play (a row per play) and counted black-screen gaps. PRD V0.16
+-- removed it: nobody reads it, and at 285 screens it would be about 15GB. Drop what earlier
+-- runs of this file created.
 create extension if not exists pg_cron with schema pg_catalog;
-select cron.schedule('prune-plays', '17 1 * * *', 'select public.prune_plays()');
+do $$
+begin
+  if exists (select 1 from cron.job where jobname = 'prune-plays') then
+    perform cron.unschedule('prune-plays');
+  end if;
+end $$;
+drop function if exists public.screen_gaps(int, numeric);
+drop function if exists public.prune_plays(int);
+drop table if exists public.plays_daily;
+drop table if exists public.play_losses;
+drop table if exists public.plays;
 
 -- v5 (PRD v0.6 §4.1.4, issue #22): alert settings and outage detection. Sending (WhatsApp,
 -- daily email) is separate (issues #23, #24); it reads these tables.

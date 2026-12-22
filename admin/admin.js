@@ -7,7 +7,7 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.22 · 19.12.2026';
+const ADMIN_VERSION = '1.23 · 22.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -342,8 +342,8 @@ function planner(group, slots, creatives) {
     for (let pos = 0; pos < cyc.act.length; pos++) {
       const a = cyc.act[pos], c = a.list[choice(a, lo)], d = ms(c);
       if (t < st + d || pos === cyc.act.length - 1) return { start: st, end: st + d, n: cyc.act.length, pos, loop: lo, loopMs: cyc.starts[lo + 1] - cyc.starts[lo], slot: a.slot, creative: c,
-        // every active slot of this loop, with the creative it shows in it
-        loopSlots: cyc.act.map((x) => ({ slot: x.slot, list: x.list, creative: x.list[choice(x, lo)] })) };
+        // every active slot, with all the creatives in its rotation at this time
+        loopSlots: cyc.act.map((x) => ({ slot: x.slot, list: x.list })) };
       st += d;
     }
     return null;
@@ -1750,8 +1750,14 @@ async function alertsPage() {
 }
 
 // ------------------------------------------------------------------ "מה מתנגן" (admins and sales managers)
-// Every slot of the playlist's loop, in order: the creative it shows in this round, big, and
-// the others in its rotation below. Follows the clock like the screens do.
+// A thumbnail of every creative that is on the playlist's screens at this time, with its dates.
+// Not a live view: what has ended, has not started or is switched off is left out.
+const datesText = (c) => {
+  const from = c.start_date ? whenText(c.start_date, c.start_time, '00:00') : '', to = c.end_date ? whenText(c.end_date, c.end_time, '23:59') : '';
+  if (from && to) return `מ-${from} עד ${to}`;
+  if (from) return `מ-${from}, ללא תאריך סיום`;
+  return to ? `עד ${to}` : 'ללא הגבלת תאריכים';
+};
 async function nowPage(params) {
   app.innerHTML = '<p class="muted">טוען...</p>';
   const retry = (msg) => {
@@ -1776,38 +1782,35 @@ async function nowPage(params) {
     if (cq.error) return retry(cq.error.message);
     creatives = cq.data;
   }
-  app.innerHTML = h`<div class="hero"><div><h1>מה מתנגן</h1><div class="small muted">מתעדכן לבד לפי השעון, כמו המסכים.</div></div><span class="spacer"></span>
+  app.innerHTML = h`<div class="hero"><div><h1>מה מתנגן</h1><div class="small muted">כל התכנים שבשידור עכשיו, עם תאריכי השידור שלהם.</div></div><span class="spacer"></span>
       ${groups.length > 1 ? h`<select id="ng">${groups.map((g) => h`<option value="${g.id}" ${g.id === group.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>` : h`<b>${esc(group.name)}</b>`}
       ${sizeChip(group)}</div>
-    <div class="row small muted" id="nowinfo"></div>
+    <div class="small muted" id="nowinfo"></div>
     <div class="nowgrid" id="nowgrid"></div>`;
   if ($('#ng')) $('#ng').onchange = (e) => { location.hash = '#/now?g=' + e.target.value; };
   const plan = planner(group, sq.data, creatives);
   const wide = group.width && group.height && group.width / group.height > 2.5;
-  const big = [Math.max(120, Math.min(wide ? 480 : 300, window.innerWidth - 90)), wide ? 140 : 220];
+  const box = [Math.max(120, Math.min(wide ? 380 : 210, window.innerWidth - 90)), wide ? 120 : 180];
   $('#nowgrid').classList.toggle('wide', !!wide);
-  let lastKey = '';
+  let lastKey = null;
   const draw = () => {
     const grid = $('#nowgrid');
     if (!grid) { clearInterval(groupTimer); return; }
     const p = plan(Date.now());
-    if (!p) { if (lastKey !== 'none') grid.innerHTML = '<div class="empty">אין סלוטים פעילים היום.</div>'; lastKey = 'none'; $('#nowinfo').textContent = ''; return; }
-    $('#nowinfo').textContent = `${p.n} סלוטים בסבב · סבב של ${Math.round(p.loopMs / 1000)} שניות · ${Math.max(0, Math.ceil((p.end - Date.now()) / 1000))} שניות עד ההחלפה הבאה`;
-    const key = p.loop + ':' + p.pos + ':' + p.start;
+    const items = p ? p.loopSlots.flatMap((x) => x.list.map((c) => ({ c, slot: x.slot }))) : [];
+    const key = items.map((x) => x.c.id).join();
     if (key === lastKey) return;
     lastKey = key;
-    grid.innerHTML = p.loopSlots.map((x, i) => {
-      const live = i === p.pos;
-      const others = x.list.filter((c) => c.id !== x.creative.id);
-      return h`<section class="card nowslot ${live ? 'live' : ''}">
-        <div class="row nowrap"><span class="pos">${i + 1}</span><b class="name">${esc(x.slot.label || 'סלוט ' + (i + 1))}</b><span class="spacer"></span>${live ? '<span class="tag ok">על המסך עכשיו</span>' : ''}</div>
-        <div class="nowbig">${frame(group, thumbOf(x.creative), big[0], big[1])}</div>
-        <div class="small"><b>${esc(x.creative.name)}</b> <span class="muted">· ${x.creative.kind === 'video' ? 'סרטון' : 'תמונה'} · ${playSecs(x.creative, group)} שנ'</span></div>
-        ${others.length ? h`<div class="meta">עוד ברוטציה:</div><div class="nowrot">${others.map((c) => h`<span title="${esc(c.name)}">${frame(group, thumbOf(c), 90, 60)}</span>`).join('')}</div>` : ''}
-      </section>`;
-    }).join('');
+    $('#nowinfo').textContent = !items.length ? '' : items.length === 1 ? 'תוכן אחד בשידור' : `${items.length} תכנים בשידור`;
+    grid.innerHTML = items.map(({ c, slot }) => h`<section class="card nowitem">
+        <div class="nowpic">${frame(group, thumbOf(c), box[0], box[1])}</div>
+        <b class="name" title="${esc(c.name)}">${esc(c.name)}</b>
+        <div class="small">${datesText(c)}</div>
+        <div class="meta">${esc(slot.label || 'סלוט ' + (sq.data.indexOf(slot) + 1))} · ${c.kind === 'video' ? 'סרטון' : 'תמונה'}</div>
+      </section>`).join('') || '<div class="empty">אין תכנים בשידור כרגע.</div>';
   };
-  draw(); clearInterval(groupTimer); groupTimer = setInterval(draw, 1000);
+  // once a minute, so a page left open drops what has ended and adds what has started
+  draw(); clearInterval(groupTimer); groupTimer = setInterval(draw, 60000);
 }
 
 // ------------------------------------------------------------------ users (admins only)

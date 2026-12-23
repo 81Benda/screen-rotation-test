@@ -321,18 +321,13 @@ label.pl-row{cursor:pointer}
 
 /* ------------------------------------------------------------- "מה מתנגן" */
 #nowinfo{margin:-12px 0 16px;color:var(--text-2)}
-#nowinfo:not(:empty)::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--bad-dot);box-shadow:0 0 0 3px var(--bad-soft);animation:pulse 1.6s ease-in-out infinite}
-@keyframes pulse{50%{opacity:.35}}
-.nowgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}
-.nowslot{margin:0;display:flex;flex-direction:column;gap:10px;min-width:0;transition:border-color .2s,box-shadow .2s}
-.nowslot.live{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 10px 28px -10px rgba(47,91,234,.35)}
-.nowslot.live .pos{background:var(--accent)}
-.nowslot .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nowbig{display:flex;justify-content:center;align-items:center;min-height:180px;background:#181b21 radial-gradient(ellipse at 50% 0%,#262a33,#15181d 70%);border-radius:var(--radius-sm);padding:14px;overflow:hidden}
-.nowbig .frame{max-width:100%}
-.nowrot{display:flex;flex-wrap:wrap;gap:6px}
-.nowrot .frame{border-radius:4px;opacity:.85}
-@media (min-width:641px){.nowgrid.wide{grid-template-columns:repeat(auto-fill,minmax(520px,1fr))}}
+.nowgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}
+.nowitem{margin:0;display:flex;flex-direction:column;gap:4px;min-width:0}
+.nowitem .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nowpic{display:flex;justify-content:center;align-items:center;min-height:150px;margin-bottom:6px;background:#181b21 radial-gradient(ellipse at 50% 0%,#262a33,#15181d 70%);border-radius:var(--radius-sm);padding:12px;overflow:hidden}
+.nowpic .frame{max-width:100%}
+.nowgrid .empty{grid-column:1/-1}
+@media (min-width:641px){.nowgrid.wide{grid-template-columns:repeat(auto-fill,minmax(420px,1fr))}}
 
 /* ------------------------------------------------------------- narrow: sidebar becomes a top bar */
 @media (max-width:900px){

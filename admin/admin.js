@@ -7,7 +7,7 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.29 · 24.12.2026';
+const ADMIN_VERSION = '1.30 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -764,9 +764,9 @@ const playlistFields = (g = {}) => [
 ];
 const playlistRow = (f) => ({ name: f.name, width: +f.width, height: +f.height, slot_seconds: +f.slot_seconds || 10, fit: f.fit });
 
-// Deletes a playlist, after showing what goes with it: its slots and creatives, and its screens.
-// The graphics stay in the bank. Nothing is sent to the players, so they go on playing what
-// they have. Resolves to true when it was deleted.
+// Deletes a playlist with its slots and creatives. Its screens stay in the system with no
+// playlist (db v12), and the graphics stay in the bank. Nothing is sent to the players, so they
+// go on playing what they have. Resolves to true when it was deleted.
 async function deletePlaylist(group) {
   const [scq, slq] = await Promise.all([
     db.from('screens').select('id,name').eq('group_id', group.id).order('name'),
@@ -775,21 +775,25 @@ async function deletePlaylist(group) {
   if (fail(scq.error || slq.error, 'טעינה')) return false;
   const screens = scq.data, slots = slq.data.length, creatives = slq.data.reduce((n, x) => n + x.creatives.length, 0);
   const count = (n, one, many) => (n === 1 ? one : n + ' ' + many);
-  const goes = [slots && count(slots, 'סלוט אחד', 'סלוטים'), creatives && count(creatives, 'קריאייטיב אחד', 'קריאייטיבים'), screens.length && count(screens.length, 'מסך אחד', 'מסכים')].filter(Boolean);
+  const goes = [slots && count(slots, 'סלוט אחד', 'סלוטים'), creatives && count(creatives, 'קריאייטיב אחד', 'קריאייטיבים')].filter(Boolean);
   const yes = await openDialog(h`<form method="dialog"><h2 style="margin:0">מחיקת "${esc(group.name)}"</h2>
-    <div class="small">${goes.length ? 'יחד עם הרשימה יימחקו: ' + goes.join(', ') + '.' : 'הרשימה ריקה.'} אי אפשר לשחזר. הגרפיקות נשארות בבנק.</div>
-    ${screens.length ? h`<div class="picklist">${screens.map((s) => h`<div class="pick-row"><b>${esc(s.name)}</b></div>`).join('')}</div>
-      <div class="small"><b>המסכים האלה ימשיכו להציג את התוכן האחרון שקיבלו,</b> עד שהנגנים שלהם ישויכו לרשימה אחרת או שיוחלף התוכן ב-Vnnox. כדי לשמור אותם במערכת, מעבירים אותם קודם לרשימה אחרת בדף "נגנים".</div>
-      <label class="row small"><input type="checkbox" data-sure> גם המסכים יימחקו מהמערכת, עם ההיסטוריה שלהם</label>` : ''}
-    <div class="row"><button type="button" class="primary danger-bg" data-a="ok" ${screens.length ? 'disabled' : ''}>מחיקת הרשימה</button><button value="cancel" autofocus>ביטול</button></div></form>`, (d, done) => {
-    const ok = $('[data-a=ok]', d), sure = $('[data-sure]', d);
-    if (sure) sure.onchange = () => { ok.disabled = !sure.checked; };
-    ok.onclick = () => done(true);
+    <div class="small">${goes.length ? 'יחד עם הרשימה יימחקו: ' + goes.join(', ') + '.' : 'אין ברשימה תוכן.'} אי אפשר לשחזר. הגרפיקות נשארות בבנק.</div>
+    ${screens.length ? h`<div class="small"><b>${screens.length === 1 ? 'הנגן הזה לא נמחק, רק השיוך שלו לרשימה מתבטל:' : 'הנגנים האלה לא נמחקים, רק השיוך שלהם לרשימה מתבטל:'}</b></div>
+      <div class="picklist">${screens.map((s) => h`<div class="pick-row"><b>${esc(s.name)}</b></div>`).join('')}</div>
+      <div class="small muted">עד שישויכו לרשימה אחרת, בדף "נגנים", הם ימשיכו להציג את התוכן האחרון שקיבלו.</div>` : ''}
+    <div class="row"><button type="button" class="primary danger-bg" data-a="ok">מחיקת הרשימה</button><button value="cancel" autofocus>ביטול</button></div></form>`, (d, done) => {
+    $('[data-a=ok]', d).onclick = () => done(true);
   });
   if (!yes) return false;
+  if (screens.length) {
+    // First, and by itself: in a database before v12 this fails, and nothing is deleted.
+    // There, deleting the playlist would delete its screens too.
+    const { error } = await db.from('screens').update({ group_id: null, publish_id: null, publish_state: null, publish_progress: null, publish_error: null }).eq('group_id', group.id);
+    if (fail(error && error.code === '23502' ? new Error('צריך קודם להתקין את עדכון מסד הנתונים (גרסה 12). שום דבר לא נמחק') : error, 'ביטול שיוך')) return false;
+  }
   const { error } = await db.from('groups').delete().eq('id', group.id);
   if (fail(error, 'מחיקה')) return false;
-  toast(`הרשימה "${group.name}" נמחקה`);
+  toast(`הרשימה "${group.name}" נמחקה` + (screens.length ? '. ' + (screens.length === 1 ? 'הנגן שלה לא משויך עכשיו' : 'הנגנים שלה לא משויכים עכשיו') : ''), 5000);
   return true;
 }
 
@@ -1604,7 +1608,7 @@ async function statusPage(params) {
       const grp = groups[x.group_id];
       const lastErr = ls.recent_errors && ls.recent_errors.length ? ls.recent_errors[ls.recent_errors.length - 1] : '';
       return h`<tr><td data-l="מסך"><b>${esc(x.name)}</b>${x.vnnox_name || x.vnnox_sn ? h`<div class="meta">${esc([x.vnnox_name, x.vnnox_sn].filter(Boolean).join(' · '))}</div>` : ''}</td>
-        <td data-l="רשימת ניגון"><a href="#/group/${x.group_id}">${esc(grp ? grp.name : '')}</a></td>
+        <td data-l="רשימת ניגון">${grp ? h`<a href="#/group/${grp.id}">${esc(grp.name)}</a>` : '<span class="muted small">לא משויך</span>'}</td>
         <td data-l="מצב"><span class="dot ${x.st.cls}"></span>${esc(x.st.text)}${x.st.src ? h` <span class="meta">(${x.st.src})</span>` : ''}${x.st.off ? h`<div class="meta">${fmtAgo(x.st.off)} ללא תקשורת</div>` : ''}</td>
         <td data-l="תוכן במסך" class="small">${x.pub ? h`<span class="dot ${x.pub.cls}"></span>${esc(x.pub.text)}` : '—'}</td>
         <td data-l="דיווח אחרון" class="small">${x.last_seen ? fmtDateTime(x.last_seen) : '—'}</td>
@@ -1631,8 +1635,11 @@ async function playersPage() {
   const groups = Object.fromEntries(g.data.map((x) => [x.id, x]));
   const bySn = new Map(s.data.filter((x) => x.vnnox_sn).map((x) => [x.vnnox_sn.trim().toLowerCase(), x]));
   const screenOf = (p) => bySn.get(p.sn.toLowerCase()) || null;
-  const noSn = s.data.filter((x) => !x.vnnox_sn);
-  const assignedN = players.filter(screenOf).length;
+  // a screen keeps its row, with no playlist, when its playlist is deleted
+  const inList = (p) => { const sc = screenOf(p); return !!(sc && sc.group_id); };
+  const noSn = s.data.filter((x) => !x.vnnox_sn && x.group_id);
+  const loose = s.data.filter((x) => !x.vnnox_sn && !x.group_id);
+  const assignedN = players.filter(inList).length;
   const onN = players.filter((p) => p.online).length;
   const picked = new Set();
   const f = { q: '', show: 'all', g: '', on: '' };
@@ -1657,14 +1664,31 @@ async function playersPage() {
     </div>
     <div class="tablewrap"><table class="status players"><thead><tr><th><input type="checkbox" id="pall" aria-label="סימון הכול"></th><th>נגן</th><th>דגם</th><th>מספר סידורי</th><th>מצב</th><th>רשימת ניגון</th><th>כתובת נגן</th></tr></thead>
     <tbody id="prows"></tbody></table></div>
-    ${noSn.length ? h`<p class="small muted">מסכים במערכת שלא משויכים לנגן Vnnox: ${noSn.map((x) => h`<a href="#/group/${x.group_id}">${esc(x.name)}</a>`).join(', ')}. אפשר לשייך אותם בעריכת המסך ברשימה שלו.</p>` : ''}`}`;
+    ${noSn.length ? h`<p class="small muted">מסכים במערכת שלא משויכים לנגן Vnnox: ${noSn.map((x) => h`<a href="#/group/${x.group_id}">${esc(x.name)}</a>`).join(', ')}. אפשר לשייך אותם בעריכת המסך ברשימה שלו.</p>` : ''}`}
+    ${loose.length ? h`<div class="card"><h2>מסכים בלי רשימה ובלי נגן Vnnox</h2><div class="dlist">${loose.map((x) => h`<div class="drow" data-loose="${x.id}"><b style="flex:1">${esc(x.name)}</b>
+      <button data-a="assign">שיוך לרשימה</button><button class="icon danger" data-a="del" title="מחיקת המסך" aria-label="מחיקת המסך">${ICON.trash}</button></div>`).join('')}</div></div>` : ''}`;
   $('#refresh').onclick = route;
+  $$('[data-loose]').forEach((el) => {
+    const x = loose.find((y) => y.id === el.dataset.loose);
+    $('[data-a=assign]', el).onclick = async () => {
+      if (!g.data.length) { toast('אין רשימות ניגון'); return; }
+      const r = await formDialog('שיוך "' + x.name + '" לרשימה', [{ name: 'g', label: 'רשימת ניגון', type: 'select', value: '', options: g.data.map((y) => [y.id, y.name + (y.width ? ' · ' + dimsText(y.width, y.height) : '')]) }], 'שיוך');
+      if (!r) return;
+      const { error } = await db.from('screens').update({ group_id: r.g, width: null, height: null }).eq('id', x.id);
+      if (!fail(error, 'שיוך')) { toast('המסך שויך'); route(); }
+    };
+    $('[data-a=del]', el).onclick = async () => {
+      if (!(await confirmBox(`למחוק את המסך "${x.name}"? כל ההיסטוריה שלו (נפילות) תימחק.`))) return;
+      const { error } = await db.from('screens').delete().eq('id', x.id);
+      if (!fail(error, 'מחיקה')) route();
+    };
+  });
   if (!players.length) return;
 
   const visible = () => players.filter((p) => {
     const sc = screenOf(p);
-    if (f.show === 'free' && sc) return false;
-    if (f.show === 'used' && !sc) return false;
+    if (f.show === 'free' && inList(p)) return false;
+    if (f.show === 'used' && !inList(p)) return false;
     if (f.g && (!sc || sc.group_id !== f.g)) return false;
     if (f.on === 'on' && !p.online) return false;
     if (f.on === 'off' && p.online) return false;
@@ -1703,10 +1727,10 @@ async function playersPage() {
   };
   const sel = () => players.filter((p) => picked.has(p.sn));
   const bar = () => {
-    const n = picked.size, used = sel().filter(screenOf).length;
+    const n = picked.size, used = sel().filter(inList).length;
     $('#pn').textContent = n ? 'נבחרו ' + n + ' נגנים' + (used ? ' (' + used + ' כבר משויכים)' : '') : 'לא נבחרו נגנים';
     $('#passign').disabled = !n || !$('#ptarget').value;
-    $('#pcopy').disabled = !used;
+    $('#pcopy').disabled = !sel().some(screenOf);
     $('#punassign').disabled = !used;
   };
   $('#pq').oninput = (e) => { f.q = e.target.value.trim().toLowerCase(); draw(); };
@@ -1719,13 +1743,15 @@ async function playersPage() {
     const grp = groups[$('#ptarget').value];
     const list = sel();
     if (!grp || !list.length) return;
-    const moving = list.filter((p) => { const sc = screenOf(p); return sc && sc.group_id !== grp.id; });
+    const moving = list.filter((p) => inList(p) && screenOf(p).group_id !== grp.id);
+    const back = list.filter((p) => screenOf(p) && !inList(p)); // screens with no playlist
     const fresh = list.filter((p) => !screenOf(p));
-    const same = list.length - moving.length - fresh.length;
-    if (!fresh.length && !moving.length) { toast('כל הנגנים שנבחרו כבר ברשימה "' + grp.name + '"'); return; }
+    const same = list.length - moving.length - back.length - fresh.length;
+    if (!fresh.length && !moving.length && !back.length) { toast('כל הנגנים שנבחרו כבר ברשימה "' + grp.name + '"'); return; }
     const msg = ['לשייך לרשימה "' + grp.name + '"' + (grp.width ? ' (' + dimsText(grp.width, grp.height) + ')' : '') + '?'];
     const nPl = (n) => (n === 1 ? 'נגן אחד' : n + ' נגנים');
     if (fresh.length) msg.push(nPl(fresh.length) + (fresh.length === 1 ? ' יתווסף כמסך חדש.' : ' יתווספו כמסכים חדשים.'));
+    if (back.length) msg.push(nPl(back.length) + (back.length === 1 ? ' שלא משויך ישויך, עם ההיסטוריה שלו.' : ' שלא משויכים ישויכו, עם ההיסטוריה שלהם.'));
     if (moving.length) msg.push(nPl(moving.length) + (moving.length === 1 ? ' יעבור' : ' יעברו') + ' מרשימה אחרת: ' + moving.slice(0, 5).map((p) => p.name + ' (מ-' + ((groups[screenOf(p).group_id] || {}).name || '') + ')').join(', ') + (moving.length > 5 ? ' ועוד ' + (moving.length - 5) : '') + '. הרשימה הקודמת תפסיק להתנגן עליהם.');
     if (same) msg.push(same + ' כבר ברשימה הזו, ונשארים כמו שהם.');
     if (grp.live) msg.push('הרשימה פעילה: תוך 2-3 דקות היא תחליף את מה שמתנגן עכשיו בנגנים האלה, גם תוכנית שהוגדרה ידנית ב-Vnnox.');
@@ -1740,15 +1766,15 @@ async function playersPage() {
       else created.push(...data);
     }
     // a screen takes its new playlist's size (null = the playlist's, in screens_check_size)
-    for (const p of moving) {
+    for (const p of [...moving, ...back]) {
       const { error } = await db.from('screens').update({ group_id: grp.id, width: null, height: null }).eq('id', screenOf(p).id);
       if (error) errors.push(p.name + ': ' + error.message);
     }
     b.textContent = 'שיוך לרשימה';
     if (errors.length) fail(new Error(errors.slice(0, 3).join(' · ')), 'שיוך');
-    else toast('שויכו ' + (created.length + moving.length) + ' נגנים לרשימה "' + grp.name + '"', 4000);
+    else toast('שויכו ' + (created.length + moving.length + back.length) + ' נגנים לרשימה "' + grp.name + '"', 4000);
     vnnoxAt = 0;
-    if (created.length || moving.length) playlistChanged([grp.id]);
+    if (created.length || moving.length || back.length) playlistChanged([grp.id]);
     if (created.length && !grp.live) await urlsDialog(created, 'מסכים חדשים ברשימה "' + grp.name + '"');
     route();
   };
@@ -1757,7 +1783,7 @@ async function playersPage() {
     if (list.length) urlsDialog(list, 'כתובות נגן');
   };
   $('#punassign').onclick = async () => {
-    const list = sel().filter(screenOf);
+    const list = sel().filter(inList);
     if (!list.length) return;
     if (!(await confirmBox('לבטל את השיוך של ' + list.length + ' נגנים? המסכים שלהם יימחקו מהמערכת, והנגנים יפסיקו לקבל תוכן ממנה (גם ההיסטוריה שלהם, כמו נפילות, תימחק).'))) return;
     const ids = list.map((p) => screenOf(p).id);
@@ -1800,11 +1826,11 @@ async function addScreensDialog(group) {
     };
     const draw = () => {
       const t = q.value.trim().toLowerCase();
-      shown = players.filter((p) => (!free.checked || !p.screen)
+      shown = players.filter((p) => (!free.checked || !p.screen || !p.screen.group_id)
         && (!t || [p.name, p.product, p.sn].some((x) => x && x.toLowerCase().includes(t))));
       list.innerHTML = shown.slice(0, 400).map((p) => h`<label class="pick-row"><input type="checkbox" data-sn="${esc(p.sn)}" ${picked.has(p.sn) ? 'checked' : ''}>
         <span class="dot ${p.online ? 'ok' : 'bad'}" title="${p.online ? 'מחובר' : 'ללא תקשורת'}"></span>
-        <span><b>${esc(p.name)}</b> <span class="meta">${esc(p.product)} · <bdi dir="ltr">${esc(p.sn)}</bdi>${p.screen ? ' · ברשימה "' + esc(gName[p.screen.group_id] || '') + '"' : ''}</span></span></label>`).join('')
+        <span><b>${esc(p.name)}</b> <span class="meta">${esc(p.product)} · <bdi dir="ltr">${esc(p.sn)}</bdi>${p.screen && p.screen.group_id ? ' · ברשימה "' + esc(gName[p.screen.group_id] || '') + '"' : ''}</span></span></label>`).join('')
         || '<p class="muted small">אין נגנים שמתאימים לחיפוש.</p>';
       $$('[data-sn]', list).forEach((cb) => { cb.onchange = () => { if (cb.checked) picked.add(cb.dataset.sn); else picked.delete(cb.dataset.sn); count(); }; });
       count();
@@ -1819,7 +1845,8 @@ async function addScreensDialog(group) {
   }, 'wide');
   if (res !== 'add') return res;
   const list = players.filter((p) => picked.has(p.sn));
-  const moving = list.filter((p) => p.screen), fresh = list.filter((p) => !p.screen);
+  const moving = list.filter((p) => p.screen && p.screen.group_id), fresh = list.filter((p) => !p.screen);
+  const back = list.filter((p) => p.screen && !p.screen.group_id); // screens with no playlist
   if (moving.length && !(await confirmBox((moving.length === 1 ? 'נגן אחד כבר משויך לרשימה אחרת ויעבור' : moving.length + ' נגנים כבר משויכים לרשימות אחרות ויעברו') + ' לרשימה "' + group.name + '": '
     + moving.slice(0, 5).map((p) => p.name + ' (מ-' + (gName[p.screen.group_id] || '') + ')').join(', ') + (moving.length > 5 ? ' ועוד ' + (moving.length - 5) : '') + '. הרשימה הקודמת תפסיק להתנגן עליהם.'))) return false;
   if (!(await joinLive(group, list.length))) return false;
@@ -1830,16 +1857,16 @@ async function addScreensDialog(group) {
     if (error) errors.push(error.code === '23505' ? 'אחד הנגנים כבר שייך למסך אחר. רענן את הדף ונסה שוב' : error.message);
     else created.push(...data);
   }
-  for (const p of moving) {
+  for (const p of [...moving, ...back]) {
     const { error } = await db.from('screens').update({ group_id: group.id, width: null, height: null }).eq('id', p.screen.id);
     if (error) errors.push(p.name + ': ' + error.message);
   }
   if (errors.length) fail(new Error(errors.slice(0, 3).join(' · ')), 'הוספת מסכים');
-  else toast('נוספו ' + (created.length + moving.length) + ' מסכים לרשימה', 4000);
+  else toast('נוספו ' + (created.length + moving.length + back.length) + ' מסכים לרשימה', 4000);
   vnnoxAt = 0;
-  if (created.length || moving.length) playlistChanged([group.id]);
+  if (created.length || moving.length || back.length) playlistChanged([group.id]);
   if (created.length && !group.live) await urlsDialog(created, 'מסכים חדשים ברשימה "' + group.name + '"');
-  return created.length + moving.length > 0;
+  return created.length + moving.length + back.length > 0;
 }
 
 // The player URLs of screens, to paste into each player's Webpage widget in Vnnox.
@@ -1879,7 +1906,7 @@ async function alertsPage() {
     const s = scr[o.screen_id] || {};
     const end = o.closed_at ? new Date(o.closed_at).getTime() : Date.now();
     return h`<tr><td data-l="מסך"><b>${esc(s.name || '?')}</b></td>
-      <td data-l="רשימת ניגון">${esc(gName[s.group_id] || '')}</td>
+      <td data-l="רשימת ניגון">${s.group_id ? esc(gName[s.group_id] || '') : '<span class="muted">לא משויך</span>'}</td>
       <td data-l="דיווח אחרון" class="small">${fmtDateTime(o.since)}</td>
       <td data-l="משך" class="small">${fmtAgo(end - new Date(o.since).getTime())}${o.closed_at ? '' : ' (עדיין)'}</td>
       <td data-l="חזר" class="small">${o.closed_at ? fmtDateTime(o.closed_at) : '<span class="bad">עדיין ללא תקשורת</span>'}</td>

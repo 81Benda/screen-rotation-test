@@ -446,3 +446,16 @@ form.card .bad:empty{display:none}
 .modes input{min-height:0;margin-top:4px;accent-color:var(--accent)}
 .modes .meta{display:block}
 @media (max-width:640px){.modes{grid-template-columns:1fr}.folder{max-width:100%}}
+
+/* ------------------------------------------------------------- exclusive content, and times of a creative */
+.solebar{background:var(--accent-soft);border-color:var(--accent-line);gap:10px 16px}
+.solelist{display:flex;flex-wrap:wrap;gap:8px;min-width:0}
+.solechip{display:inline-flex;align-items:center;gap:2px;max-width:100%;background:#fff;border:1px solid var(--accent-line);border-radius:var(--radius-sm);padding:3px 6px}
+.solechip .link{flex-direction:column;align-items:flex-start;gap:0;min-width:0;text-align:start;white-space:normal}
+.solechip .name{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.solechip .icon{width:28px;min-width:28px;min-height:28px;border:0;background:none}
+.tile.flash{animation:flash 2.2s ease-out}
+@keyframes flash{0%,60%{border-color:var(--accent);box-shadow:0 0 0 4px var(--accent-line)}100%{box-shadow:0 0 0 0 transparent}}
+.when{margin-top:8px}
+.fields [data-err]:empty{display:none}
+.fields button.link{align-self:flex-start}

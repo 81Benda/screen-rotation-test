@@ -143,7 +143,7 @@ begin
             'start_time', to_char(c.start_time, 'HH24:MI'),  -- v8: on from start date + time
             'end_time', to_char(c.end_time, 'HH24:MI'),      -- to the end of end date + time's minute
             'weight', c.weight,
-            'exclusive', c.exclusive,  -- v7: plays alone in its slot on its dates
+            'exclusive', c.exclusive,  -- v7: on its dates only exclusive creatives play
             'seconds', greatest(1, coalesce(c.play_seconds,
                          case when c.kind = 'video' and c.duration > 0 then c.duration else g.slot_seconds end))
           ) order by c.created_at, c.id)
@@ -644,8 +644,9 @@ for each row execute function public.groups_resize_screens();
 -- v7 (PRD V0.17): exclusive creatives, screen status from the Vnnox API, WhatsApp sending.
 -- =====================================================================================
 
--- A creative marked exclusive ("בלעדי") plays alone in its slot on its dates; the rest of the
--- slot comes back when they are over. It needs an end date, so it can't take a slot for good.
+-- While creatives marked exclusive ("בלעדי") are on, in any slot, only they play on the screens of
+-- the playlist (PRD V0.32; before that, only their own slot); the rest comes back when their dates
+-- are over. An end date is needed, so they can't take a screen for good.
 alter table public.creatives add column if not exists exclusive boolean not null default false;
 do $$
 begin

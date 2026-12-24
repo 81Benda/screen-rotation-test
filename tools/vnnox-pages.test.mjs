@@ -37,6 +37,18 @@ test('an exclusive creative plays alone on its dates only', () => {
   assert.equal(paths(s, c), 'x');
   assert.equal(paths(s, c, '2026-12-25 00:00'), 'solo');
 });
+test('exclusive creatives in any slot stop all the other slots, and rotate together', () => {
+  const s = [slot('a'), slot('b'), slot('c')], dates = { exclusive: true, end_date: '2026-12-24', end_time: '13:00' };
+  const c = [cr('a', 'x'), cr('a', 'one', dates), cr('b', 'y'), cr('c', 'two', { ...dates, end_time: '14:00' })];
+  assert.equal(paths(s, c), 'one two');
+  assert.equal(paths(s, c, '2026-12-24 13:01'), 'two');
+  assert.equal(paths(s, c, '2026-12-24 14:01'), 'x y');
+});
+test('an exclusive creative that is switched off, or in a slot that is, stops nothing', () => {
+  const dates = { exclusive: true, end_date: '2026-12-25' };
+  assert.equal(paths([slot('a'), slot('b')], [cr('a', 'x'), cr('b', 'solo', { ...dates, enabled: false })]), 'x');
+  assert.equal(paths([slot('a'), slot('b', { enabled: false })], [cr('a', 'x'), cr('b', 'solo', dates)]), 'x');
+});
 test('switched off slots and creatives, and empty slots, are left out', () => {
   assert.equal(paths([slot('a', { enabled: false }), slot('b'), slot('c')], [cr('a', 'x'), cr('b', 'y'), cr('b', 'z', { enabled: false })]), 'y');
 });

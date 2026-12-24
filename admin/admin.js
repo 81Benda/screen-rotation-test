@@ -8,7 +8,7 @@ import { makeVideo, makeImage, videoFormat, videoFps, VARIANT_QUALITY } from './
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.34 · 24.12.2026';
+const ADMIN_VERSION = '1.35 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -68,6 +68,8 @@ const endAt = (c) => (c.end_date ? c.end_date + ' ' + hm(c.end_time, '23:59') : 
 // (same rule as isOn in player/player.js).
 const isOn = (c, at) => !(startAt(c) && startAt(c) > at) && !(endAt(c) && endAt(c) < at);
 const isOver = (c, at) => !!(endAt(c) && endAt(c) < at);
+// Plays from or until an hour, not whole days.
+const hasHours = (c) => hm(c.start_time, '00:00') !== '00:00' || hm(c.end_time, '23:59') !== '23:59';
 // "19.12.2026" or "19.12.2026 08:30" when the time is not the default
 const whenText = (d, t, dflt) => ilDate(d) + (hm(t, dflt) !== dflt ? ' ' + hm(t, dflt) : '');
 const fmtTime = (ms) => new Intl.DateTimeFormat('he-IL', { timeZone: TZ, hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date(ms));
@@ -355,6 +357,10 @@ function weightedSeq(list) {
 // How long a creative stays on screen (same rule as player_schedule in db/schema.sql).
 const playSecs = (c, group) => Math.max(1, Number(c.play_seconds) || (c.kind === 'video' && c.duration > 0 ? Number(c.duration) : group.slot_seconds || 10));
 
+// The exclusive creatives on air at this Israel minute. While there are any, in any slot, only
+// they play on the playlist's screens.
+const exclusiveOn = (slots, creatives, at) => creatives.filter((c) => c.exclusive && c.enabled && isOn(c, at) && slots.some((s) => s.enabled && s.id === c.slot_id));
+
 function planner(group, slots, creatives) {
   const gcd = (a, b) => { while (b) [a, b] = [b, a % b]; return a; };
   const ms = (c) => Math.max(1000, Math.round(playSecs(c, group) * 1000));
@@ -363,12 +369,11 @@ function planner(group, slots, creatives) {
   function cycle(at) {
     if (byMin[at]) return byMin[at];
     const act = [];
+    const only = exclusiveOn(slots, creatives, at).length > 0; // then only exclusive creatives play
     for (const s of slots) {
       if (!s.enabled) continue;
-      let list = creatives.filter((c) => c.slot_id === s.id && c.enabled && isOn(c, at))
+      const list = creatives.filter((c) => c.slot_id === s.id && c.enabled && isOn(c, at) && (c.exclusive || !only))
         .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id < b.id ? -1 : 1));
-      const ex = list.filter((c) => c.exclusive);
-      if (ex.length) list = ex; // an exclusive creative plays alone in its slot on its dates (player.js exclusiveOnly)
       if (list.length) act.push({ slot: s, list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
     }
     const key = act.map((a) => a.list.map((c) => c.id).join(',')).join('|');
@@ -916,18 +921,24 @@ async function groupPage(id) {
     else if (isOver(c, nowAt)) w.push(['', 'הסתיים']);
     else if (startAt(c) && startAt(c) > nowAt) w.push(['', 'מתחיל ב-' + whenText(c.start_date, c.start_time, '00:00')]);
     if (c.remove_at) w.push(['warn', 'לא מתנגן. יוסר אוטומטית ב-' + ilDate(dayIL(c.remove_at))]);
-    if (c.exclusive) w.push(['ok', 'בלעדי בסלוט' + (c.end_date ? ' עד ' + whenText(c.end_date, c.end_time, '23:59') : '')]);
-    else {
-      const ex = exclusiveNow(c.slot_id);
-      const last = ex.slice().sort((a, b) => (endAt(a) < endAt(b) ? -1 : 1)).pop();
-      if (ex.length && c.enabled) w.push(['warn', 'מושהה: "' + ex[0].name + '" בלעדי בסלוט עד ' + whenText(last.end_date, last.end_time, '23:59')]);
+    if (c.exclusive) w.push(['ok', 'בלעדי' + (c.end_date ? ' עד ' + whenText(c.end_date, c.end_time, '23:59') : '')]);
+    else if (soleNow.length && c.enabled && isOn(c, nowAt)) {
+      const last = soleNow.slice().sort((a, b) => (endAt(a) < endAt(b) ? -1 : 1)).pop();
+      w.push(['warn', 'מושהה: יש ברשימה תוכן בלעדי עד ' + whenText(last.end_date, last.end_time, '23:59')]);
     }
     return w;
   }
-  // exclusive creatives that play today in this slot (the rest of the slot waits for them)
-  function exclusiveNow(slotId) {
-    return creatives.filter((x) => x.slot_id === slotId && x.exclusive && x.enabled && isOn(x, nowAt));
-  }
+  // Exclusive creatives: on air now (the rest of the playlist waits for them), and the ones still
+  // to come. The row at the top of the page lists them.
+  const soleNow = exclusiveOn(slots, creatives, nowAt);
+  const slotOn = (c) => slots.some((s) => s.enabled && s.id === c.slot_id);
+  const sole = [...soleNow, ...creatives.filter((c) => c.exclusive && c.enabled && slotOn(c) && startAt(c) > nowAt)]
+    .sort((a, b) => slots.findIndex((s) => s.id === a.slot_id) - slots.findIndex((s) => s.id === b.slot_id));
+  const soleBar = () => h`<div class="card row solebar"><div class="solehead"><b>תוכן בלעדי</b><br><span class="small">${soleNow.length
+      ? (sole.length === 1 ? 'רק הוא מתנגן' : 'רק תכנים בלעדיים מתנגנים') + ' עכשיו במסכים של הרשימה' : 'עוד לא התחיל. כשיתחיל, רק תוכן בלעדי יתנגן'}</span></div>
+    <div class="solelist">${sole.map((c) => { const i = slots.findIndex((s) => s.id === c.slot_id); return h`<span class="solechip"><button type="button" class="link" data-goto="${c.id}" title="מעבר לתוכן ברשימה"><b class="name">${esc(c.name)}</b>
+        <span class="meta">${esc(slots[i].label || 'סלוט ' + (i + 1))} · ${datesText(c)}</span></button>${sole.length > 1 ? h`<button type="button" class="icon" data-unsole="${c.id}" title="ביטול הבלעדיות של התוכן הזה" aria-label="ביטול הבלעדיות של ${esc(c.name)}">${ICON.close}</button>` : ''}</span>`; }).join('')}</div>
+    <span class="spacer"></span><button type="button" data-unsole="all">${sole.length > 1 ? 'ביטול הבלעדיות לכולם' : 'ביטול הבלעדיות'}</button></div>`;
 
   const slotHtml = (s, i) => {
     const list = creatives.filter((c) => c.slot_id === s.id);
@@ -962,16 +973,20 @@ async function groupPage(id) {
             ${w.length ? h`<div class="tags">${w.map(([cls, t]) => h`<span class="tag ${cls}">${esc(t)}</span>`).join('')}</div>` : ''}
             ${sizeOf(group) && c.media && !adapted(c) ? '<button data-a="adapt" class="primary wide">התאמה לרשימה</button>' : c.media && lowQ(c) ? '<button data-a="adapt" class="wide">שיפור איכות</button>' : ''}
             <details><summary>זמנים ותאריכים</summary>
-              <div class="fields">
+              ${c.start_date || c.end_date ? h`<div class="small when">${datesText(c)}</div>` : ''}
+              <form class="fields" data-when novalidate>
                 <label>זמן ניגון (שניות)<input type="number" step="0.5" min="1" max="600" data-f="play_seconds" value="${c.play_seconds ?? ''}" placeholder="${playSecs({ ...c, play_seconds: null }, group)} (ברירת מחדל)"></label>
                 <label>מתאריך<input type="date" data-f="start_date" value="${c.start_date || ''}"></label>
-                <label>משעה<input type="time" data-f="start_time" value="${hm(c.start_time, '00:00')}" ${c.start_date ? '' : 'disabled title="קודם בוחרים תאריך"'}></label>
+                <label>משעה<input type="time" data-f="start_time" value="${hm(c.start_time, '00:00')}"></label>
                 <label>עד תאריך<input type="date" data-f="end_date" value="${c.end_date || ''}"></label>
-                <label>עד שעה<input type="time" data-f="end_time" value="${hm(c.end_time, '23:59')}" ${c.end_date ? '' : 'disabled title="קודם בוחרים תאריך"'}></label>
+                <label>עד שעה<input type="time" data-f="end_time" value="${hm(c.end_time, '23:59')}"></label>
+                <button type="button" class="link" data-a="allday" ${hasHours(c) ? '' : 'hidden'}>ביטול שעות הניגון (כל היום)</button>
                 ${s.rotation === 'weighted' ? h`<label>משקל<input type="number" min="1" max="100" data-f="weight" value="${c.weight}"></label>` : ''}
-                <label class="check wide" title="בתאריכים שלו הסלוט מנגן רק אותו. כשהם עוברים, הסלוט חוזר לרוטציה הרגילה"><input type="checkbox" data-f="exclusive" ${c.exclusive ? 'checked' : ''}> בלעדי בסלוט: רק הוא מתנגן בתאריכים שלו</label>
-                <button data-a="delcr" class="danger wide">הסרה מהסלוט</button>
-              </div>
+                <label class="check wide" title="אפשר לסמן כמה תכנים, גם בסלוטים שונים, ואז רק הם מתנגנים. כשהתאריכים עוברים, הרשימה חוזרת לרגיל"><input type="checkbox" data-f="exclusive" ${c.exclusive ? 'checked' : ''}> בלעדי: רק הוא מתנגן במסך, בלי שאר הסלוטים</label>
+                <div class="small bad" data-err role="alert"></div>
+                <button class="primary" data-a="savewhen" disabled>שמירה</button>
+                <button type="button" data-a="delcr" class="danger">הסרה מהסלוט</button>
+              </form>
             </details>
           </div>
         </article>`;
@@ -1003,6 +1018,7 @@ async function groupPage(id) {
       <div class="row hero-actions"><button id="editg">${ICON.gear}הגדרות</button><button id="delg" class="danger">${ICON.trash}מחיקה</button>
         ${screens.length && !group.live ? h`<button id="golive" class="primary">${ICON.send}הפעלה במסכים</button>` : ''}</div>
     </div>
+    ${sole.length ? soleBar() : ''}
     <div id="pubbar" hidden></div>
     ${sizeOf(group) ? '' : '<div class="card notice">לרשימה הזו עוד אין גודל מסך. קבע אותו ב"הגדרות", כדי שהתצוגות וההתאמה של הגרפיקות יהיו לפי המסך.</div>'}
     ${unadapted.length ? h`<div class="card notice row"><span>${unadapted.length === 1 ? 'קובץ אחד לא מותאם' : unadapted.length + ' קבצים לא מותאמים'} לגודל הרשימה (${dims(group.width, group.height)}, ${FIT_SHORT[fitCss(group)]}). המסכים מנגנים אותם כמו שהם.</span><span class="spacer"></span><button class="primary" id="adaptall">התאמת הכל</button><span class="small muted" id="adaptprog"></span></div>` : ''}
@@ -1048,6 +1064,28 @@ async function groupPage(id) {
       sessionStorage.setItem('tab', b.dataset.tab);
       $$('.tabs [data-tab]').forEach((x) => x.classList.toggle('on', x === b));
       $$('[data-pane]').forEach((p) => { p.hidden = p.dataset.pane !== b.dataset.tab; });
+    };
+  });
+
+  // ---- the row of exclusive content
+  $$('[data-goto]').forEach((b) => {
+    b.onclick = () => {
+      $('.tabs [data-tab=content]').click();
+      const tile = $('[data-cr="' + b.dataset.goto + '"]');
+      tile.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      tile.classList.remove('flash'); void tile.offsetWidth; tile.classList.add('flash');
+    };
+  });
+  $$('[data-unsole]').forEach((b) => {
+    b.onclick = async () => {
+      const list = b.dataset.unsole === 'all' ? sole : sole.filter((c) => c.id === b.dataset.unsole);
+      const places = list.flatMap((c) => shared(c) || []);
+      if (places.length && !(await confirmBox(`הבלעדיות תתבטל בכל המקומות של השיבוץ המשותף:\n${places.map((x) => '• ' + placeName(x)).join('\n')}\n\nלהמשיך?`))) return;
+      const { error } = await db.from('creatives').update({ exclusive: false }).in('id', list.map((c) => c.id));
+      if (fail(error, 'ביטול הבלעדיות')) return;
+      toast('הבלעדיות בוטלה. המסכים יתעדכנו תוך 2-3 דקות', 4000);
+      playlistChanged([group.id, ...places.map((x) => x.slots && x.slots.group_id)]);
+      route();
     };
   });
 
@@ -1237,33 +1275,62 @@ async function groupPage(id) {
     // creatives
     $$('[data-cr]', el).forEach((row) => {
       const c = creatives.find((x) => x.id === row.dataset.cr);
-      $$('[data-f]', row).forEach((inp) => {
-        inp.onchange = async () => {
-          const k = inp.dataset.f;
-          let v = inp.type === 'checkbox' ? inp.checked : inp.value;
-          if (inp.type === 'date') v = v || null;
-          if (k === 'start_time') v = v || '00:00';
-          if (k === 'end_time') v = v || '23:59';
-          if (k === 'weight') v = Math.max(1, Math.min(100, parseInt(v, 10) || 1));
-          if (k === 'play_seconds') v = v === '' ? null : Math.max(1, Math.min(600, Math.round(parseFloat(v) * 10) / 10 || 10));
-          const back = () => { if (inp.type === 'checkbox') inp.checked = c[k]; else if (inp.type === 'time') inp.value = hm(c[k], k === 'start_time' ? '00:00' : '23:59'); else inp.value = c[k] ?? ''; };
-          const sd = k === 'start_date' ? v : c.start_date, ed = k === 'end_date' ? v : c.end_date;
-          const next = { ...c, [k]: v };
-          if (sd && ed && endAt(next) < startAt(next)) { toast(ed < sd ? 'תאריך הסיום לפני תאריך ההתחלה' : 'שעת הסיום לפני שעת ההתחלה'); back(); return; }
-          // exclusive content needs an end date, so it can't take the slot for good
-          if ((k === 'exclusive' ? v : c.exclusive) && !ed) { toast(k === 'exclusive' ? 'לתוכן בלעדי צריך תאריך סיום. קבע "עד תאריך" ואז סמן' : 'לתוכן בלעדי צריך תאריך סיום', 5000); back(); return; }
-          // a shared assignment: dates, play time, weight and exclusive change in all its playlists
-          const sh = shared(c);
-          if (sh && ['start_date', 'end_date', 'start_time', 'end_time', 'play_seconds', 'weight', 'exclusive'].includes(k)
-            && !(await confirmBox(`השינוי יחול על ${sh.length} המקומות של השיבוץ המשותף:\n${sh.map((x) => '• ' + placeName(x)).join('\n')}\n\nלהמשיך?`))) { back(); return; }
-          const { error } = await db.from('creatives').update({ [k]: v }).eq('id', c.id);
-          if (!fail(error, 'שמירה')) {
-            toast((sh && k !== 'enabled' ? `נשמר ב-${sh.length} מקומות` : 'נשמר') + '. המסכים יתעדכנו תוך 2-3 דקות');
-            playlistChanged(sh && k !== 'enabled' ? sh.map((x) => x.slots && x.slots.group_id) : [group.id]);
-            route();
-          }
-        };
-      });
+      const on = $('.switch [data-f=enabled]', row);
+      on.onchange = async () => {
+        const { error } = await db.from('creatives').update({ enabled: on.checked }).eq('id', c.id);
+        if (fail(error, 'שמירה')) { on.checked = c.enabled; return; }
+        toast('נשמר. המסכים יתעדכנו תוך 2-3 דקות');
+        playlistChanged([group.id]);
+        route();
+      };
+      // Dates, hours, play time, weight and exclusive are saved together, with the button: a time
+      // field reports a change after every digit, so saving on each change cut the typing short.
+      const form = $('[data-when]', row), fld = (k) => $('[data-f=' + k + ']', form), save = $('[data-a=savewhen]', form), allDay = $('[data-a=allday]', form);
+      const readWhen = () => {
+        const v = { start_date: fld('start_date').value || null, start_time: fld('start_time').value || '00:00',
+          end_date: fld('end_date').value || null, end_time: fld('end_time').value || '23:59', exclusive: fld('exclusive').checked };
+        const secs = fld('play_seconds').value;
+        v.play_seconds = secs === '' ? null : Math.max(1, Math.min(600, Math.round(parseFloat(secs) * 10) / 10 || 10));
+        if (fld('weight')) v.weight = Math.max(1, Math.min(100, parseInt(fld('weight').value, 10) || 1));
+        // an hour means nothing without its date
+        if (!v.start_date) v.start_time = '00:00';
+        if (!v.end_date) v.end_time = '23:59';
+        return v;
+      };
+      const was = readWhen();
+      const changes = () => { const v = readWhen(); return Object.fromEntries(Object.entries(v).filter(([k, x]) => x !== was[k])); };
+      const whenError = (v) => (v.start_date && v.end_date && endAt(v) < startAt(v) ? (v.end_date < v.start_date ? 'תאריך הסיום לפני תאריך ההתחלה' : 'שעת הסיום לפני שעת ההתחלה')
+        // exclusive content needs an end date, so it can't take the screen for good
+        : v.exclusive && !v.end_date ? 'לתוכן בלעדי צריך תאריך סיום. קבע "עד תאריך"' : '');
+      const drawWhen = () => {
+        save.disabled = !Object.keys(changes()).length;
+        allDay.hidden = !hasHours(readWhen());
+        $('[data-err]', form).textContent = '';
+      };
+      form.oninput = (e) => {
+        // an hour with no date: today, or the start date when that is later
+        const k = e.target.dataset.f;
+        if (k === 'start_time' && e.target.value && !fld('start_date').value) fld('start_date').value = todayIL();
+        if (k === 'end_time' && e.target.value && !fld('end_date').value) fld('end_date').value = [fld('start_date').value, todayIL()].sort().pop();
+        drawWhen();
+      };
+      allDay.onclick = () => { fld('start_time').value = '00:00'; fld('end_time').value = '23:59'; drawWhen(); if (!save.disabled) form.requestSubmit(); };
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const v = changes();
+        if (!Object.keys(v).length) return;
+        const err = $$('input', form).some((x) => x.validity.badInput) ? 'יש תאריך או שעה שלא הושלמו' : whenError(readWhen());
+        if (err) { $('[data-err]', form).textContent = err; return; }
+        // a shared assignment: all of these change in all its playlists
+        const sh = shared(c);
+        if (sh && !(await confirmBox(`השינוי יחול על ${sh.length} המקומות של השיבוץ המשותף:\n${sh.map((x) => '• ' + placeName(x)).join('\n')}\n\nלהמשיך?`))) return;
+        save.disabled = true;
+        const { error } = await db.from('creatives').update(v).eq('id', c.id);
+        if (fail(error, 'שמירה')) { save.disabled = false; return; }
+        toast((sh ? `נשמר ב-${sh.length} מקומות` : 'נשמר') + '. המסכים יתעדכנו תוך 2-3 דקות');
+        playlistChanged(sh ? sh.map((x) => x.slots && x.slots.group_id) : [group.id]);
+        route();
+      };
       const adapt = $('[data-a=adapt]', row);
       if (adapt) adapt.onclick = async () => {
         const prog = $('[data-progress]', el);

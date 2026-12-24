@@ -69,9 +69,14 @@ async function loadPlaylist(groupId: string) {
     && !(c.variant && c.variant.width === group.width && c.variant.height === group.height && c.variant.fit === group.fit));
   if (wrong.length) problems.push((wrong.length === 1 ? 'קובץ אחד לא מותאם' : wrong.length + ' קבצים לא מותאמים') + ' לגודל הרשימה. צריך ללחוץ "התאמת הכל"');
   let built = { pages: [] as Page[], loops: 0, slots: 0, seconds: 0, shortened: false };
-  try { built = buildPages(contentOf(group, slots, creatives), minIL(Date.now())); } catch (e) { problems.push(e instanceof Error ? e.message : String(e)); }
-  const pages = built.pages.length ? built.pages : [BLACK_PAGE];
-  return { group, built, pages, key: sha(pages), empty: !built.pages.length, problems };
+  const content = contentOf(group, slots, creatives), now = Date.now();
+  const orBlack = (list: Page[]) => (list.length ? list : [BLACK_PAGE]);
+  try { built = buildPages(content, minIL(now)); } catch (e) { problems.push(e instanceof Error ? e.message : String(e)); }
+  const pages = orBlack(built.pages);
+  // The key this same content had a minute ago: when it is the one of the last check, nobody
+  // edited anything, and only the clock changed what is on air.
+  const keyBefore = () => { try { return sha(orBlack(buildPages(content, minIL(now - 60000)).pages)); } catch { return null; } };
+  return { group, built, pages, key: sha(pages), keyBefore, empty: !built.pages.length, problems };
 }
 
 // url, md5 and size of every file in the program. Each file is read once, in a stream.
@@ -159,13 +164,13 @@ async function sync(groupId: string, now: boolean, all: boolean, getPlayers: () 
   if (!mine.length) { if (now) throw new Problem('עדכון של הרשימה הזו כבר רץ. נסה שוב בעוד דקה'); return none; }
   const done: Row = { live_lock: null };
   try {
-    const { group, pages, key, problems } = await loadPlaylist(groupId);
+    const { group, pages, key, keyBefore, problems } = await loadPlaylist(groupId);
     done.live_problem = problems.length ? problems.join('. ') : null;
     if (problems.length) { if (now) throw new Problem(done.live_problem); return none; }
     // Every program starts over from its first page, so a change is sent only when a minute
-    // passed with no other change.
+    // passed with no other change. A start or end time that arrived is sent at once.
     done.live_key = key;
-    if (!now && group.live_key !== key) return none;
+    if (!now && group.live_key !== key && group.live_key !== keyBefore()) return none;
     const screens = await ok(db.from('screens').select('id,vnnox_sn,publish_state,publish_at,vnnox_publications(pages_key)')
       .eq('group_id', groupId).not('vnnox_sn', 'is', null)) as Row[];
     let due = screens.filter((s) => all || s.vnnox_publications?.pages_key !== key || s.publish_state === 'waiting'

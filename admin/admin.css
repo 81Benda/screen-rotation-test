@@ -333,7 +333,18 @@ label.pl-row{cursor:pointer}
 /* one line that scrolls sideways; a playlist shown alone wraps, so all of it is seen at once */
 .nowstrip{display:flex;gap:14px;overflow-x:auto;padding-bottom:6px}
 .one .nowstrip{flex-wrap:wrap}
-.nowitem{flex:none;width:min-content;min-width:180px;display:flex;flex-direction:column;gap:2px}
+button.nowitem{flex:none;width:min-content;min-width:180px;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:2px;padding:0;border:0;background:none;color:inherit;font-weight:400;text-align:start;white-space:normal;border-radius:var(--radius-sm)}
+.nowitem:hover .name{color:var(--accent)}
+.nowitem:focus-visible{outline-offset:-2px}
+.playmark{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+.playmark svg{width:34px;height:34px;padding:6px;border-radius:50%;background:rgba(14,16,20,.65);fill:#fff;stroke:none}
+/* a graphic opened large */
+dialog.view{width:fit-content;min-width:min(300px,92vw);background:var(--card);max-width:96vw;padding:0;overflow:hidden}
+.viewhead{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px}
+.viewhead .name{width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.viewbox{width:min(92vw,calc(80vh * var(--ar)));min-width:0;margin:0 auto;background:var(--screen)}
+.viewbox img,.viewbox video{display:block;width:100%;height:100%}
+dialog.view [data-err]{margin:0;padding:10px 14px}
 .nowitem .name{width:0;min-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nowpic{display:flex;justify-content:center;align-items:center;height:154px;margin-bottom:6px;background:#181b21 radial-gradient(ellipse at 50% 0%,#262a33,#15181d 70%);border-radius:var(--radius-sm);padding:12px;overflow:hidden}
 

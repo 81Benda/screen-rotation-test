@@ -17,7 +17,7 @@
 (function () {
   'use strict';
 
-  var VERSION = 'p1.14';
+  var VERSION = 'p1.15';
   var CFG = window.ROTATION_CONFIG || {};
   var MEDIA_CACHE = 'rs-media-v1';
 
@@ -368,11 +368,10 @@
   function cycleFor(ms) {
     var at = minStr(ms), mkey = schedVer + '|' + at;
     if (mkey === minCycKey) return minCyc;
-    var act = [], ids = [], i, j;
+    var act = [], ids = [], only = exclusiveOn(at), i, j;
     for (i = 0; i < sched.slots.length; i++) {
       var s = sched.slots[i], list = [], cs = s.creatives || [];
-      for (j = 0; j < cs.length; j++) if (isOn(cs[j], at)) list.push(cs[j]);
-      list = exclusiveOnly(list);
+      for (j = 0; j < cs.length; j++) if (isOn(cs[j], at) && (cs[j].exclusive || !only)) list.push(cs[j]);
       if (!list.length) continue;
       act.push({ slot: s, list: list, seq: s.rotation === 'weighted' ? weightedSeq(list) : null });
       for (j = 0; j < list.length; j++) ids.push(list[j].id);
@@ -399,12 +398,14 @@
     return cyc;
   }
 
-  // A creative marked "exclusive" (בלעדי) plays alone in its slot on its dates; when its dates
-  // are over the slot goes back to its usual rotation. Several exclusive ones rotate together.
-  function exclusiveOnly(list) {
-    var ex = [], i;
-    for (i = 0; i < list.length; i++) if (list[i].exclusive) ex.push(list[i]);
-    return ex.length ? ex : list;
+  // While creatives marked "exclusive" (בלעדי) are on, in any slot, only they play on the screen.
+  // When their dates are over everything goes back to the usual rotation.
+  function exclusiveOn(at) {
+    for (var i = 0; i < sched.slots.length; i++) {
+      var cs = sched.slots[i].creatives || [];
+      for (var j = 0; j < cs.length; j++) if (cs[j].exclusive && isOn(cs[j], at)) return true;
+    }
+    return false;
   }
 
   // Smooth weighted round robin: weights 2:1 give A,B,A,A,B,A... spread out, not in blocks.

@@ -62,9 +62,11 @@ const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
 
 // The pages for what is on air at this Israel minute. No pages = nothing is on air.
 export function buildPages(content: Content, at: string, max = MAX_PAGES): Built {
+  const on = (c: Creative) => !(c.start && c.start > at) && !(c.end && c.end < at);
+  // while exclusive creatives are on, in any slot, only they play
+  const only = content.slots.some((s) => s.creatives.some((c) => c.exclusive && on(c)));
   const act = content.slots.map((s) => {
-    let list = s.creatives.filter((c) => !(c.start && c.start > at) && !(c.end && c.end < at));
-    if (list.some((c) => c.exclusive)) list = list.filter((c) => c.exclusive); // plays alone in its slot
+    const list = s.creatives.filter((c) => on(c) && (c.exclusive || !only));
     const seq = s.rotation === 'weighted' ? weightedSeq(list.map((c) => c.weight)) : list.map((_, i) => i);
     return { list, seq };
   }).filter((a) => a.list.length);

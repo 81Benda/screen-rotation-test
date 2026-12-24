@@ -1232,8 +1232,8 @@ async function bankPage() {
   app.innerHTML = h`<div class="hero"><div><h1>בנק גרפיקות</h1>
       <div class="muted small">כל קובץ שעלה למערכת נמצא כאן פעם אחת, גם אם הוא משובץ בכמה סלוטים. משבצים מכאן בלי להעלות שוב. שיבוץ מכאן ליותר מרשימה אחת הוא שיבוץ משותף.</div></div>
       <span class="spacer"></span>
-      <label class="btn primary">${ICON.upload}העלאה לבנק<input type="file" accept="${ACCEPT}" multiple hidden id="bupbank"></label>
-      <label class="btn">${ICON.upload}העלאה ושיבוץ לכמה רשימות<input type="file" accept="${ACCEPT}" multiple hidden id="bup"></label></div>
+      <div class="row hero-actions"><label class="btn primary">${ICON.upload}העלאה לבנק<input type="file" accept="${ACCEPT}" multiple hidden id="bupbank"></label>
+      <label class="btn">${ICON.upload}העלאה ושיבוץ לכמה רשימות<input type="file" accept="${ACCEPT}" multiple hidden id="bup"></label></div></div>
     <div class="progress small" id="bprog"></div>
     <div class="card toolbar">
       <input type="search" id="fq" placeholder="חיפוש לפי שם, למשל ברוסטר" value="${esc(F.q)}">

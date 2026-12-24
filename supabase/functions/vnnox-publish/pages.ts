@@ -14,7 +14,8 @@ export type Content = { slots: { id: string; rotation: string; creatives: Creati
 export type Page = { name: string; type: 'VIDEO' | 'PICTURE'; ms: number; path: string };
 export type Built = { pages: Page[]; loops: number; slots: number; seconds: number; shortened: boolean };
 
-// The page limit of Vnnox is not documented; 300 pages were tried on an LCB2K. Longer rotations are cut to fewer loops.
+// The page limit of Vnnox is not documented; an LCB2K took and played one of 300.
+// Longer rotations are cut to fewer loops.
 export const MAX_PAGES = 200;
 
 const hm = (t: unknown, dflt: string) => (t ? String(t).slice(0, 5) : dflt);

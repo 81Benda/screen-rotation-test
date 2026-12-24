@@ -920,7 +920,7 @@ revoke all on function public.remove_idle_creatives() from public, anon, authent
 select cron.schedule('remove-idle-creatives', '20 * * * *', 'select public.remove_idle_creatives()');
 
 -- =====================================================================================
--- v11 (PRD V0.24): a player that was deleted in Vnnox leaves its playlist by itself.
+-- v11 (PRD V0.25): a player that was deleted in Vnnox leaves its playlist by itself.
 -- =====================================================================================
 -- When the player was first not found in the full list of the Vnnox account. null = it is there.
 alter table public.screens add column if not exists vnnox_missing_since timestamptz;

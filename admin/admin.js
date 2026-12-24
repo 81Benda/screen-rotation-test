@@ -7,7 +7,7 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.27 · 24.12.2026';
+const ADMIN_VERSION = '1.28 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -764,6 +764,35 @@ const playlistFields = (g = {}) => [
 ];
 const playlistRow = (f) => ({ name: f.name, width: +f.width, height: +f.height, slot_seconds: +f.slot_seconds || 10, fit: f.fit });
 
+// Deletes a playlist, after showing what goes with it: its slots and creatives, and its screens.
+// The graphics stay in the bank. Nothing is sent to the players, so they go on playing what
+// they have. Resolves to true when it was deleted.
+async function deletePlaylist(group) {
+  const [scq, slq] = await Promise.all([
+    db.from('screens').select('id,name').eq('group_id', group.id).order('name'),
+    db.from('slots').select('id,creatives(id)').eq('group_id', group.id),
+  ]);
+  if (fail(scq.error || slq.error, 'טעינה')) return false;
+  const screens = scq.data, slots = slq.data.length, creatives = slq.data.reduce((n, x) => n + x.creatives.length, 0);
+  const count = (n, one, many) => (n === 1 ? one : n + ' ' + many);
+  const goes = [slots && count(slots, 'סלוט אחד', 'סלוטים'), creatives && count(creatives, 'קריאייטיב אחד', 'קריאייטיבים'), screens.length && count(screens.length, 'מסך אחד', 'מסכים')].filter(Boolean);
+  const yes = await openDialog(h`<form method="dialog"><h2 style="margin:0">מחיקת "${esc(group.name)}"</h2>
+    <div class="small">${goes.length ? 'יחד עם הרשימה יימחקו: ' + goes.join(', ') + '.' : 'הרשימה ריקה.'} אי אפשר לשחזר. הגרפיקות נשארות בבנק.</div>
+    ${screens.length ? h`<div class="picklist">${screens.map((s) => h`<div class="pick-row"><b>${esc(s.name)}</b></div>`).join('')}</div>
+      <div class="small"><b>המסכים האלה ימשיכו להציג את התוכן האחרון שקיבלו,</b> עד שהנגנים שלהם ישויכו לרשימה אחרת או שיוחלף התוכן ב-Vnnox. כדי לשמור אותם במערכת, מעבירים אותם קודם לרשימה אחרת בדף "נגנים".</div>
+      <label class="row small"><input type="checkbox" data-sure> גם המסכים יימחקו מהמערכת, עם ההיסטוריה שלהם</label>` : ''}
+    <div class="row"><button type="button" class="primary danger-bg" data-a="ok" ${screens.length ? 'disabled' : ''}>מחיקת הרשימה</button><button value="cancel" autofocus>ביטול</button></div></form>`, (d, done) => {
+    const ok = $('[data-a=ok]', d), sure = $('[data-sure]', d);
+    if (sure) sure.onchange = () => { ok.disabled = !sure.checked; };
+    ok.onclick = () => done(true);
+  });
+  if (!yes) return false;
+  const { error } = await db.from('groups').delete().eq('id', group.id);
+  if (fail(error, 'מחיקה')) return false;
+  toast(`הרשימה "${group.name}" נמחקה`);
+  return true;
+}
+
 async function groupsPage() {
   const [g, s, sl, c] = await Promise.all([
     db.from('groups').select('*').order('name'),
@@ -783,12 +812,14 @@ async function groupsPage() {
       const slotIds = new Set(slots.map((x) => x.id));
       const live = c.data.filter((x) => slotIds.has(x.slot_id) && x.enabled && !isOver(x, nowAt)).length;
       return h`<div class="card groupcard" data-href="#/group/${grp.id}">
-        <div class="row nowrap"><a class="gname" href="#/group/${grp.id}">${esc(grp.name)}</a><span class="spacer"></span>${sizeChip(grp)}</div>
+        <div class="row nowrap"><a class="gname" href="#/group/${grp.id}">${esc(grp.name)}</a><span class="spacer"></span>${sizeChip(grp)}
+          <button class="icon danger" data-delg="${grp.id}" title="מחיקת הרשימה" aria-label="מחיקת הרשימה ${esc(grp.name)}">${ICON.trash}</button></div>
         <div class="shape">${frame(grp, '', 220, 70)}</div>
         <div class="chips"><a class="chip link" href="#/status?g=${grp.id}" title="מצב המסכים ברשימה"><span class="dot ${scr.length ? (online === scr.length ? 'ok' : 'warn') : ''}"></span>${online}/${scr.length} מחוברים</a>
           <span class="chip">${slots.length} סלוטים</span><span class="chip">${live} קריאייטיבים</span></div></div>`;
     }).join('') || '<div class="empty"><b>עוד אין רשימות ניגון</b><br>התחל ב"רשימת ניגון חדשה".</div>'}</div>`;
-  $$('[data-href]').forEach((el) => { el.onclick = (e) => { if (!e.target.closest('a')) location.hash = el.dataset.href; }; });
+  $$('[data-href]').forEach((el) => { el.onclick = (e) => { if (!e.target.closest('a, button')) location.hash = el.dataset.href; }; });
+  $$('[data-delg]').forEach((b) => { b.onclick = async () => { if (await deletePlaylist(g.data.find((x) => x.id === b.dataset.delg))) route(); }; });
   $('#addg').onclick = async () => {
     const f = await formDialog('רשימת ניגון חדשה', playlistFields(), 'יצירה', 'כל המסכים ברשימה באותו גודל. הגודל קובע איך נראות כל התצוגות של הרשימה.');
     if (!f) return;
@@ -929,7 +960,7 @@ async function groupPage(id) {
           <span class="chip">גודל שונה: ${FIT_SHORT[fitCss(group)]}</span>
         </div></div>
       <span class="spacer"></span>
-      <div class="row hero-actions"><button id="editg">${ICON.gear}הגדרות</button>
+      <div class="row hero-actions"><button id="editg">${ICON.gear}הגדרות</button><button id="delg" class="danger">${ICON.trash}מחיקה</button>
         ${screens.length && !group.live ? h`<button id="golive" class="primary">${ICON.send}הפעלה במסכים</button>` : ''}</div>
     </div>
     <div id="pubbar" hidden></div>
@@ -1062,18 +1093,13 @@ async function groupPage(id) {
   if (group.live) loadCheck().catch((e) => console.warn('vnnox-publish check', e)).then(pollPub);
 
   // ---- events
+  $('#delg').onclick = async () => { if (await deletePlaylist(group)) location.hash = '#/groups'; };
   $('#editg').onclick = async () => {
     const canAuto = 'auto_remove' in group; // the database has v10
     const f = await formDialog('הגדרות רשימת ניגון', [...playlistFields(group),
-      ...(canAuto ? [{ name: 'auto_remove', label: 'הסרה אוטומטית של תוכן שלא מתנגן חודש (כבוי, או שהתאריך שלו עבר). הקובץ נשאר בבנק', type: 'select', value: group.auto_remove ? 'on' : 'off', options: [['off', 'כבויה'], ['on', 'פעילה']] }] : []),
-      { name: 'delete', label: 'למחיקת הרשימה, הסלוטים והמסכים שלה הקלד: מחק (הגרפיקות נשארות בבנק)', placeholder: '' }], 'שמירה',
+      ...(canAuto ? [{ name: 'auto_remove', label: 'הסרה אוטומטית של תוכן שלא מתנגן חודש (כבוי, או שהתאריך שלו עבר). הקובץ נשאר בבנק', type: 'select', value: group.auto_remove ? 'on' : 'off', options: [['off', 'כבויה'], ['on', 'פעילה']] }] : [])], 'שמירה',
       'שינוי הגודל משנה גם את המסכים של הרשימה. אחרי שינוי גודל או התאמה, הקבצים יסומנו "לא מותאם" עד ש"התאמת הכל".');
     if (!f) return;
-    if (f.delete === 'מחק') {
-      const { error } = await db.from('groups').delete().eq('id', group.id);
-      if (!fail(error, 'מחיקה')) location.hash = '#/groups';
-      return;
-    }
     const row = playlistRow(f);
     if (canAuto) row.auto_remove = f.auto_remove === 'on';
     if (row.auto_remove && !group.auto_remove && slots.length) {

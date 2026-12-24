@@ -7,13 +7,14 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.29 · 24.12.2026';
+const ADMIN_VERSION = '1.31 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
 document.getElementById('ver').textContent = 'גרסה ' + ADMIN_VERSION;
 let db = null;
 let me = null; // {id, role: 'admin'|'sales', name, blocked}
+let shownFor; // the signed-in user id the page on screen was drawn for (null = login page)
 // A user name without "@" signs in as <name>@users.screens.local (same rule in the admin-users function).
 const LOGIN_DOMAIN = 'users.screens.local';
 const loginEmail = (l) => { l = l.trim().toLowerCase(); return l.includes('@') ? l : l + '@' + LOGIN_DOMAIN; };
@@ -743,10 +744,27 @@ async function loginPage() {
   $('#lf').onsubmit = async (e) => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.target));
-    const { error } = await db.auth.signInWithPassword({ email: loginEmail(f.email), password: f.password });
+    const { data, error } = await db.auth.signInWithPassword({ email: loginEmail(f.email), password: f.password });
     if (error) $('#lerr').textContent = 'הכניסה נכשלה: ' + error.message;
-    else route();
+    else { shownFor = data.user.id; route(); }
   };
+}
+
+// All tabs of a browser share one sign-in. When it ends or changes in another tab, a page left
+// open here would keep its buttons and every action would fail, so it is drawn again.
+function followSignIn() {
+  db.auth.onAuthStateChange((event, session) => {
+    // not inside the callback: supabase-js holds its session lock while it runs
+    setTimeout(() => {
+      const uid = session ? session.user.id : null;
+      if (shownFor === undefined || uid === shownFor) return;
+      signInChanged();
+    }, 0);
+  });
+}
+function signInChanged() {
+  $$('dialog[open]', document).forEach((d) => d.close());
+  return route();
 }
 
 function setupPage() {
@@ -1958,7 +1976,7 @@ async function alertsPage() {
 }
 
 // ------------------------------------------------------------------ "מה מתנגן" (admins and sales managers)
-// A thumbnail of every creative that is on the playlist's screens at this time, with its dates.
+// A row for every playlist, with a thumbnail of every creative that is on its screens at this time and its dates.
 // Not a live view: what has ended, has not started or is switched off is left out.
 const datesText = (c) => {
   const from = c.start_date ? whenText(c.start_date, c.start_time, '00:00') : '', to = c.end_date ? whenText(c.end_date, c.end_time, '23:59') : '';
@@ -1966,64 +1984,137 @@ const datesText = (c) => {
   if (from) return `מ-${from}, ללא תאריך סיום`;
   return to ? `עד ${to}` : 'ללא הגבלת תאריכים';
 };
+// Every row of a query, also past the 1000 rows the server returns at a time. page(from, to) builds the query.
+async function allRows(page) {
+  const rows = [];
+  for (;;) {
+    const { data, error } = await page(rows.length, rows.length + 999);
+    if (error) throw error;
+    rows.push(...data);
+    if (data.length < 1000) return rows;
+  }
+}
 async function nowPage(params) {
   app.innerHTML = '<p class="muted">טוען...</p>';
-  const retry = (msg) => {
-    app.innerHTML = h`<div class="card"><h1>מה מתנגן</h1><p class="bad">שגיאה בטעינה${msg ? ': ' + esc(msg) : ''}</p><button class="primary" id="retry">נסה שוב</button></div>`;
+  let groups, slots, creatives;
+  try {
+    [groups, slots, creatives] = await Promise.all([
+      allRows((a, b) => db.from('groups').select('id,name,width,height,fit,slot_seconds').order('name').order('id').range(a, b)),
+      allRows((a, b) => db.from('slots').select('*').order('position').order('id').range(a, b)),
+      // without what is switched off or ended before today: it can not come on while the page is open
+      allRows((a, b) => db.from('creatives').select('id,slot_id,name,kind,file_path,poster_path,width,height,duration,play_seconds,start_date,end_date,start_time,end_time,weight,enabled,exclusive,created_at')
+        .eq('enabled', true).or('end_date.is.null,end_date.gte.' + todayIL()).order('id').range(a, b)),
+    ]);
+  } catch (e) {
+    app.innerHTML = h`<div class="card"><h1>מה מתנגן</h1><p class="bad">שגיאה בטעינה${e.message ? ': ' + esc(e.message) : ''}</p><button class="primary" id="retry">נסה שוב</button></div>`;
     $('#retry').onclick = route;
-  };
-  const gq = await db.from('groups').select('id,name,width,height,fit,slot_seconds').order('name');
-  if (gq.error) return retry(gq.error.message);
-  const groups = gq.data;
+    return;
+  }
   if (!groups.length) {
     app.innerHTML = h`<div class="card"><h1>מה מתנגן</h1><p>${me.role === 'admin' ? 'עוד אין רשימות ניגון.' : 'לא הוקצו לך רשימות ניגון. פנה למנהל המערכת.'}</p></div>`;
     return;
   }
-  const want = params.get('g') || localStorage.getItem('nowG');
-  const group = groups.find((g) => g.id === want) || groups[0];
-  localStorage.setItem('nowG', group.id);
-  const sq = await db.from('slots').select('*').eq('group_id', group.id).order('position');
-  if (sq.error) return retry(sq.error.message);
-  let creatives = [];
-  if (sq.data.length) {
-    const cq = await db.from('creatives').select('id,slot_id,name,kind,file_path,poster_path,width,height,duration,play_seconds,start_date,end_date,start_time,end_time,weight,enabled,exclusive,created_at').in('slot_id', sq.data.map((s) => s.id));
-    if (cq.error) return retry(cq.error.message);
-    creatives = cq.data;
-  }
-  app.innerHTML = h`<div class="hero"><div><h1>מה מתנגן</h1><div class="small muted">כל התכנים שבשידור עכשיו, עם תאריכי השידור שלהם.</div></div><span class="spacer"></span>
-      ${groups.length > 1 ? h`<select id="ng">${groups.map((g) => h`<option value="${g.id}" ${g.id === group.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select>` : h`<b>${esc(group.name)}</b>`}
-      ${sizeChip(group)}</div>
-    <div class="small muted" id="nowinfo"></div>
-    <div class="nowgrid" id="nowgrid"></div>`;
-  if ($('#ng')) $('#ng').onchange = (e) => { location.hash = '#/now?g=' + e.target.value; };
-  const plan = planner(group, sq.data, creatives);
-  const wide = group.width && group.height && group.width / group.height > 2.5;
-  const box = [Math.max(120, Math.min(wide ? 380 : 210, window.innerWidth - 90)), wide ? 120 : 180];
-  $('#nowgrid').classList.toggle('wide', !!wide);
-  let lastKey = null;
+  app.innerHTML = h`<div class="hero"><div><h1>מה מתנגן</h1><div class="small muted">כל התכנים שבשידור עכשיו בכל רשימת ניגון, עם תאריכי השידור שלהם.</div></div></div>
+    <div class="card toolbar nowsearch"><input type="search" id="nq" placeholder="חיפוש רשימת ניגון" aria-label="חיפוש רשימת ניגון" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="nqlist">
+      <div class="nqlist" id="nqlist" role="listbox" aria-label="רשימות ניגון" hidden></div></div>
+    <div id="nowrows">${groups.map((g) => h`<section class="card nowrow" data-g="${g.id}">
+      <div class="row nowhead"><h2><button class="link name" data-only title="הצגת הרשימה הזו בלבד">${esc(g.name)}</button></h2>${sizeChip(g)}<span class="small muted" data-count></span></div>
+      <div class="nowstrip" data-strip></div></section>`).join('')}</div>
+    <div class="empty" id="nownone" hidden>לא נמצאה רשימת ניגון בשם הזה.<br><button id="nqclear">הצגת כל הרשימות</button></div>`;
+
+  // ---- the rows
+  const rows = groups.map((group, i) => {
+    const own = slots.filter((s) => s.group_id === group.id), ids = new Set(own.map((s) => s.id));
+    const wide = group.width && group.height && group.width / group.height > 2.5;
+    return { group, el: $$('.nowrow')[i], own, plan: planner(group, own, creatives.filter((c) => ids.has(c.slot_id))),
+      box: [Math.min(wide ? 380 : 230, window.innerWidth - 90), 130], key: null };
+  });
   const draw = () => {
-    const grid = $('#nowgrid');
-    if (!grid) { clearInterval(groupTimer); return; }
-    const p = plan(Date.now());
-    const items = p ? p.loopSlots.flatMap((x) => x.list.map((c) => ({ c, slot: x.slot }))) : [];
-    const key = items.map((x) => x.c.id).join();
-    if (key === lastKey) return;
-    lastKey = key;
-    $('#nowinfo').textContent = !items.length ? '' : items.length === 1 ? 'תוכן אחד בשידור' : `${items.length} תכנים בשידור`;
-    grid.innerHTML = items.map(({ c, slot }) => h`<section class="card nowitem">
-        <div class="nowpic">${frame(group, thumbOf(c), box[0], box[1])}</div>
-        <b class="name" title="${esc(c.name)}">${esc(c.name)}</b>
-        <div class="small">${datesText(c)}</div>
-        <div class="meta">${esc(slot.label || 'סלוט ' + (sq.data.indexOf(slot) + 1))} · ${c.kind === 'video' ? 'סרטון' : 'תמונה'}</div>
-      </section>`).join('') || '<div class="empty">אין תכנים בשידור כרגע.</div>';
+    if (!rows[0].el.isConnected) { clearInterval(groupTimer); return; }
+    for (const r of rows) {
+      const p = r.plan(Date.now());
+      const items = p ? p.loopSlots.flatMap((x) => x.list.map((c) => ({ c, slot: x.slot }))) : [];
+      const key = items.map((x) => x.c.id).join();
+      if (key === r.key) continue;
+      r.key = key;
+      $('[data-count]', r.el).textContent = !items.length ? '' : items.length === 1 ? 'תוכן אחד בשידור' : `${items.length} תכנים בשידור`;
+      $('[data-strip]', r.el).innerHTML = items.map(({ c, slot }) => h`<div class="nowitem">
+          <div class="nowpic">${frame(r.group, thumbOf(c), r.box[0], r.box[1])}</div>
+          <b class="name" title="${esc(c.name)}">${esc(c.name)}</b>
+          <div class="small">${datesText(c)}</div>
+          <div class="meta">${esc(slot.label || 'סלוט ' + (r.own.indexOf(slot) + 1))} · ${c.kind === 'video' ? 'סרטון' : 'תמונה'}</div>
+        </div>`).join('') || '<div class="muted small">אין תכנים בשידור כרגע.</div>';
+    }
   };
   // once a minute, so a page left open drops what has ended and adds what has started
   draw(); clearInterval(groupTimer); groupTimer = setInterval(draw, 60000);
+
+  // ---- search: typing filters the rows and offers matching names; picking a name leaves only that playlist
+  const inp = $('#nq'), list = $('#nqlist');
+  let found = groups, active = -1;
+  const matches = (q) => {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    return groups.filter((g) => words.every((w) => g.name.toLowerCase().includes(w)));
+  };
+  const show = (gs) => {
+    const ids = new Set(gs.map((g) => g.id));
+    rows.forEach((r) => { r.el.hidden = !ids.has(r.group.id); });
+    $('#nowrows').classList.toggle('one', gs.length === 1);
+    $('#nownone').hidden = gs.length > 0;
+  };
+  const close = () => { list.hidden = true; active = -1; inp.setAttribute('aria-expanded', 'false'); inp.removeAttribute('aria-activedescendant'); };
+  const mark = (i) => {
+    active = i;
+    $$('[role=option]', list).forEach((o, k) => { o.setAttribute('aria-selected', k === i); if (k === i) o.scrollIntoView({ block: 'nearest' }); });
+    if (i < 0) inp.removeAttribute('aria-activedescendant'); else inp.setAttribute('aria-activedescendant', 'nqo' + i);
+  };
+  const open = () => {
+    found = matches(inp.value);
+    if (!found.length) return close();
+    list.innerHTML = found.map((g, i) => h`<div role="option" id="nqo${i}" data-i="${i}" aria-selected="false"><span class="name">${esc(g.name)}</span>${sizeChip(g)}</div>`).join('');
+    list.hidden = false; inp.setAttribute('aria-expanded', 'true');
+    mark(-1);
+  };
+  // the choice stays in the address, so a refresh or a saved link opens the same playlist
+  const pick = (g) => {
+    inp.value = g ? g.name : '';
+    history.replaceState(null, '', g ? '#/now?g=' + g.id : '#/now');
+    show(g ? [g] : groups); close();
+  };
+  inp.oninput = () => { history.replaceState(null, '', '#/now'); show(matches(inp.value)); open(); };
+  inp.onclick = () => { if (list.hidden) open(); };
+  inp.onblur = close;
+  inp.onkeydown = (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (list.hidden) open();
+      if (!list.hidden) mark(e.key === 'ArrowDown' ? (active + 1) % found.length : (active <= 0 ? found.length : active) - 1);
+    } else if (e.key === 'Enter' && !list.hidden) {
+      if (active >= 0) pick(found[active]);
+      else if (found.length === 1) pick(found[0]);
+      else close();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      if (!list.hidden) close(); else pick(null);
+    }
+  };
+  list.onmousedown = (e) => e.preventDefault(); // keeps the focus in the box
+  list.onclick = (e) => { const o = e.target.closest('[data-i]'); if (o) pick(found[+o.dataset.i]); };
+  $('#nqclear').onclick = () => pick(null);
+  rows.forEach((r) => { $('[data-only]', r.el).onclick = () => { pick(r.group); window.scrollTo(0, 0); }; });
+  const want = groups.find((g) => g.id === params.get('g'));
+  if (want) pick(want);
 }
 
 // ------------------------------------------------------------------ users (admins only)
 async function callUsers(body) { return callFunction('admin-users', body); }
 async function callFunction(name, body) {
+  // without a session the call would go out with the public key only and come back as "no permission"
+  const { data: s } = await db.auth.getSession();
+  if ((s.session ? s.session.user.id : null) !== shownFor) {
+    signInChanged();
+    throw new Error(s.session ? 'נכנסת בינתיים עם משתמש אחר. הפעולה לא בוצעה.' : 'ההתחברות הסתיימה. צריך להיכנס שוב ולנסות שוב.');
+  }
   const { data, error } = await db.functions.invoke(name, { body });
   if (error) {
     let msg = error.message;
@@ -2112,6 +2203,7 @@ async function route() {
   clearInterval(groupTimer); clearInterval(statusTimer);
   if (!db) return setupPage();
   const { data } = await db.auth.getSession();
+  shownFor = data.session ? data.session.user.id : null;
   if (!data.session) { me = null; return loginPage(); }
   await loadMe(data.session);
   nav.hidden = false;
@@ -2145,7 +2237,11 @@ async function route() {
 
 if (CFG.supabaseUrl && CFG.anonKey) {
   db = createClient(CFG.supabaseUrl, CFG.anonKey, { auth: { persistSession: true } });
+  followSignIn();
 }
-document.getElementById('logout').onclick = async () => { await db.auth.signOut(); me = null; location.hash = ''; route(); };
+document.getElementById('logout').onclick = async () => {
+  await db.auth.signOut({ scope: 'local' }); // this browser only, not the user's other computers
+  me = null; shownFor = null; location.hash = ''; route();
+};
 window.addEventListener('hashchange', route);
 route();

@@ -148,8 +148,9 @@ async function send(groupId: string, pages: Page[], key: string, screens: Row[],
 const RETRY_MS = 30 * 60000;
 
 // Brings the screens of a live playlist up to date. now = someone pressed a button: don't wait
-// for edits to settle, and try failed screens again.
-async function sync(groupId: string, now: boolean, getPlayers: () => Promise<Player[]>) {
+// for edits to settle, and try failed screens again. all = also screens that already got it (when
+// a playlist goes live, they may play something else meanwhile).
+async function sync(groupId: string, now: boolean, all: boolean, getPlayers: () => Promise<Player[]>) {
   const none = { sent: 0, waiting: 0, failed: 0 };
   // one check at a time for each playlist, or a slow one would send twice
   const free = new Date(Date.now() - 3 * 60000).toISOString();
@@ -167,13 +168,13 @@ async function sync(groupId: string, now: boolean, getPlayers: () => Promise<Pla
     if (!now && group.live_key !== key) return none;
     const screens = await ok(db.from('screens').select('id,vnnox_sn,publish_state,publish_at,vnnox_publications(pages_key)')
       .eq('group_id', groupId).not('vnnox_sn', 'is', null)) as Row[];
-    let due = screens.filter((s) => s.vnnox_publications?.pages_key !== key || s.publish_state === 'waiting'
+    let due = screens.filter((s) => all || s.vnnox_publications?.pages_key !== key || s.publish_state === 'waiting'
       || (s.publish_state === 'failed' && (now || Date.now() - Date.parse(s.publish_at) > RETRY_MS)));
     if (!due.length) return none;
     const players = await getPlayers();
     // offline screens that already wait keep waiting
     const online = new Set(players.filter((x) => x.online).map((x) => snKey(x.sn)));
-    due = due.filter((s) => s.publish_state !== 'waiting' || online.has(snKey(s.vnnox_sn)));
+    due = due.filter((s) => all || s.publish_state !== 'waiting' || online.has(snKey(s.vnnox_sn)));
     return due.length ? await send(groupId, pages, key, due, players) : none;
   } finally {
     await ok(db.from('groups').update(done).eq('id', groupId));
@@ -185,7 +186,7 @@ async function tick() {
   const players = () => (list ??= vnnox().players());
   const out: Row = {};
   for (const g of await ok(db.from('groups').select('id').eq('live', true)) as Row[]) {
-    try { out[g.id] = await sync(g.id, false, players); } catch (e) { out[g.id] = e instanceof Error ? e.message : String(e); console.error('tick', g.id, e); }
+    try { out[g.id] = await sync(g.id, false, false, players); } catch (e) { out[g.id] = e instanceof Error ? e.message : String(e); console.error('tick', g.id, e); }
   }
   await ok(db.rpc('vnnox_prune')); // versions that no screen has any more, older than a month
   return { ok: true, playlists: out };
@@ -261,7 +262,7 @@ Deno.serve(async (req) => {
         if (problems.length) throw new Problem(problems.join('. '));
         await ok(db.from('groups').update({ live: true }).eq('id', b.group_id));
       }
-      return json({ ok: true, ...await sync(b.group_id, true, () => vnnox().players()) });
+      return json({ ok: true, ...await sync(b.group_id, true, !!b.start, () => vnnox().players()) });
     }
     return json({ error: 'פעולה לא מוכרת' }, 400);
   } catch (e) {

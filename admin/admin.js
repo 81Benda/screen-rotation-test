@@ -1250,6 +1250,8 @@ async function groupPage(id) {
     $('[data-a=editscreen]', tr).onclick = async () => {
       const row = await screenForm('עריכת מסך', s);
       if (!row || (row.vnnox_sn && row.vnnox_sn !== s.vnnox_sn && !(await joinLive(group, 1)))) return;
+      // another player: it has nothing yet
+      if (row.vnnox_sn !== (s.vnnox_sn || null)) Object.assign(row, { publish_id: null, publish_state: null, vnnox_player_id: null, shot_url: null });
       const { error } = await db.from('screens').update(row).eq('id', s.id);
       if (!fail(error && error.code === '23505' && /vnnox_sn/.test(error.message) ? new Error('המספר הסידורי הזה כבר שייך למסך אחר') : error, 'שמירה')) { vnnoxAt = 0; route(); }
     };

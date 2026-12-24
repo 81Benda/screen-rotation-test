@@ -7,13 +7,14 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.27 · 24.12.2026';
+const ADMIN_VERSION = '1.29 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
 document.getElementById('ver').textContent = 'גרסה ' + ADMIN_VERSION;
 let db = null;
 let me = null; // {id, role: 'admin'|'sales', name, blocked}
+let shownFor; // the signed-in user id the page on screen was drawn for (null = login page)
 // A user name without "@" signs in as <name>@users.screens.local (same rule in the admin-users function).
 const LOGIN_DOMAIN = 'users.screens.local';
 const loginEmail = (l) => { l = l.trim().toLowerCase(); return l.includes('@') ? l : l + '@' + LOGIN_DOMAIN; };
@@ -743,10 +744,27 @@ async function loginPage() {
   $('#lf').onsubmit = async (e) => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.target));
-    const { error } = await db.auth.signInWithPassword({ email: loginEmail(f.email), password: f.password });
+    const { data, error } = await db.auth.signInWithPassword({ email: loginEmail(f.email), password: f.password });
     if (error) $('#lerr').textContent = 'הכניסה נכשלה: ' + error.message;
-    else route();
+    else { shownFor = data.user.id; route(); }
   };
+}
+
+// All tabs of a browser share one sign-in. When it ends or changes in another tab, a page left
+// open here would keep its buttons and every action would fail, so it is drawn again.
+function followSignIn() {
+  db.auth.onAuthStateChange((event, session) => {
+    // not inside the callback: supabase-js holds its session lock while it runs
+    setTimeout(() => {
+      const uid = session ? session.user.id : null;
+      if (shownFor === undefined || uid === shownFor) return;
+      signInChanged();
+    }, 0);
+  });
+}
+function signInChanged() {
+  $$('dialog[open]', document).forEach((d) => d.close());
+  return route();
 }
 
 function setupPage() {
@@ -1996,6 +2014,12 @@ async function nowPage(params) {
 // ------------------------------------------------------------------ users (admins only)
 async function callUsers(body) { return callFunction('admin-users', body); }
 async function callFunction(name, body) {
+  // without a session the call would go out with the public key only and come back as "no permission"
+  const { data: s } = await db.auth.getSession();
+  if ((s.session ? s.session.user.id : null) !== shownFor) {
+    signInChanged();
+    throw new Error(s.session ? 'נכנסת בינתיים עם משתמש אחר. הפעולה לא בוצעה.' : 'ההתחברות הסתיימה. צריך להיכנס שוב ולנסות שוב.');
+  }
   const { data, error } = await db.functions.invoke(name, { body });
   if (error) {
     let msg = error.message;
@@ -2084,6 +2108,7 @@ async function route() {
   clearInterval(groupTimer); clearInterval(statusTimer);
   if (!db) return setupPage();
   const { data } = await db.auth.getSession();
+  shownFor = data.session ? data.session.user.id : null;
   if (!data.session) { me = null; return loginPage(); }
   await loadMe(data.session);
   nav.hidden = false;
@@ -2117,7 +2142,11 @@ async function route() {
 
 if (CFG.supabaseUrl && CFG.anonKey) {
   db = createClient(CFG.supabaseUrl, CFG.anonKey, { auth: { persistSession: true } });
+  followSignIn();
 }
-document.getElementById('logout').onclick = async () => { await db.auth.signOut(); me = null; location.hash = ''; route(); };
+document.getElementById('logout').onclick = async () => {
+  await db.auth.signOut({ scope: 'local' }); // this browser only, not the user's other computers
+  me = null; shownFor = null; location.hash = ''; route();
+};
 window.addEventListener('hashchange', route);
 route();

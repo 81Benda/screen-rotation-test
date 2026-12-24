@@ -7,7 +7,7 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.24 · 24.12.2026';
+const ADMIN_VERSION = '1.25 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -34,6 +34,8 @@ const ICON = {
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
   upload: svg('<path d="M12 15V4M7 9l5-5 5 5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>'),
   copy: svg('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>'),
+  send: svg('<path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/>'),
+  camera: svg('<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>'),
   refresh: svg('<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>'),
 };
 
@@ -175,6 +177,47 @@ async function refreshVnnox() {
     }
   } catch (e) { console.warn('vnnox-status', e); }
 }
+
+// ------------------------------------------------------------------ live playlists (PRD V0.22)
+// A live playlist plays on its screens as a native Vnnox program. The server (Edge Function
+// vnnox-publish) sends every change to all its screens by itself, a minute after the last edit.
+// What each screen has: {cls, text, busy}. null = nothing was sent to it.
+const PUB_COLS = 'id,publish_id,publish_state,publish_progress,publish_error,publish_at,shot_url,shot_at';
+function publishState(s) {
+  if (!s.publish_state) return null;
+  const at = fmtDateTime(s.publish_at);
+  if (s.publish_state === 'waiting') return { cls: 'warn', text: 'אין למסך תקשורת. יתעדכן לבד כשיתחבר', busy: false };
+  if (s.publish_state === 'failed') return { cls: 'bad', text: 'העדכון נכשל: ' + (s.publish_error || 'סיבה לא ידועה'), busy: false };
+  if (s.publish_state === 'done') return { cls: 'ok', text: 'מתנגן, עודכן ב-' + at, busy: false };
+  // reports from Vnnox can take 2 minutes; after 10 something is probably wrong
+  const age = Date.now() - new Date(s.publish_at).getTime();
+  if (age > 600000) return { cls: 'warn', text: 'נשלח ב-' + at + ', ועוד לא דווח שהקבצים ירדו', busy: false };
+  return s.publish_state === 'downloading'
+    ? { cls: 'warn', text: 'מוריד קבצים, ' + Math.round((s.publish_progress || 0) * 100) + '%', busy: true }
+    : { cls: 'warn', text: 'נשלח, מחכה לדיווח מהמסך', busy: true };
+}
+// Vnnox keeps a picture of the screen for 2 hours.
+const shotOf = (s) => (s.shot_url && Date.now() - new Date(s.shot_at).getTime() < 7000000 ? s.shot_url : '');
+const durText = (sec) => (sec < 60 ? sec + ' שניות' : Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0') + ' דקות');
+
+// Making a playlist live, once: true = go ahead.
+function liveDialog(group, screens, check) {
+  const row = (s) => { const st = screenState(s); return h`<div class="pick-row ${s.vnnox_sn ? '' : 'off'}"><span class="dot ${st.cls}"></span>
+    <span><b>${esc(s.name)}</b> <span class="meta">${s.vnnox_sn ? esc([s.vnnox_name, st.text].filter(Boolean).join(' · ')) : 'לא מקושר לנגן ב-Vnnox, ולכן לא יקבל. מקשרים ב"עריכה" של המסך'}</span></span></div>`; };
+  const n = screens.filter((s) => s.vnnox_sn).length;
+  return openDialog(h`<h2 style="margin:0">הפעלת "${esc(group.name)}" במסכים</h2>
+    <p class="small">עושים את זה פעם אחת. מכאן כל שינוי ברשימה מגיע לבד לכל המסכים שמשויכים אליה, תוך 2-3 דקות.</p>
+    <div class="picklist">${screens.map(row).join('')}</div>
+    <p class="small muted">${check.pages} הצגות${check.loops > 1 ? ' ב-' + check.loops + ' סבבים' : ''}, ${durText(check.seconds)}, ואז מההתחלה.</p>
+    ${check.shortened ? '<div class="tag warn">הרוטציה המלאה ארוכה מדי לתוכנית אחת, ולכן היא קוצרה. כל התכנים יתנגנו, אבל לא בדיוק באותו מספר פעמים.</div>' : ''}
+    <p class="small"><b>ההפעלה מחליפה את מה שמתנגן עכשיו במסכים האלה,</b> גם תוכנית שהוגדרה ידנית ב-Vnnox. מסך בלי תקשורת יקבל את הרשימה כשיתחבר.</p>
+    <div class="row"><button class="primary" data-a="ok" ${n ? '' : 'disabled'}>הפעלה ב${n === 1 ? 'מסך אחד' : '-' + n + ' מסכים'}</button><button data-a="cancel">ביטול</button></div>`, (d, done) => {
+    $('[data-a=ok]', d).onclick = () => done(true);
+    $('[data-a=cancel]', d).onclick = () => done(null);
+  });
+}
+// Asked before screens join a live playlist, because it replaces what they play.
+const joinLive = (group, n) => !group.live || confirmBox(`הרשימה "${group.name}" פעילה. תוך 2-3 דקות היא תחליף את מה שמתנגן עכשיו ב${n === 1 ? 'מסך הזה' : '-' + n + ' המסכים האלה'}, גם תוכנית שהוגדרה ידנית ב-Vnnox. להמשיך?`);
 
 // After a change to playlists (PRD 4.1.4): if any of their screens has no connection, a popup
 // lists them, with sending a WhatsApp message "screen X has no connection" to the numbers in
@@ -754,7 +797,7 @@ async function groupsPage() {
   };
 }
 
-let groupTimer = null;
+let groupTimer = null, pubTimer = null;
 async function groupPage(id) {
   const [gq, sq, slq] = await Promise.all([
     db.from('groups').select('*').eq('id', id).single(),
@@ -879,8 +922,10 @@ async function groupPage(id) {
           <span class="chip">גודל שונה: ${FIT_SHORT[fitCss(group)]}</span>
         </div></div>
       <span class="spacer"></span>
-      <button id="editg">${ICON.gear}הגדרות</button>
+      <div class="row hero-actions"><button id="editg">${ICON.gear}הגדרות</button>
+        ${screens.length && !group.live ? h`<button id="golive" class="primary">${ICON.send}הפעלה במסכים</button>` : ''}</div>
     </div>
+    <div id="pubbar" hidden></div>
     ${sizeOf(group) ? '' : '<div class="card notice">לרשימה הזו עוד אין גודל מסך. קבע אותו ב"הגדרות", כדי שהתצוגות וההתאמה של הגרפיקות יהיו לפי המסך.</div>'}
     ${unadapted.length ? h`<div class="card notice row"><span>${unadapted.length === 1 ? 'קובץ אחד לא מותאם' : unadapted.length + ' קבצים לא מותאמים'} לגודל הרשימה (${dims(group.width, group.height)}, ${FIT_SHORT[fitCss(group)]}). המסכים מנגנים אותם כמו שהם.</span><span class="spacer"></span><button class="primary" id="adaptall">התאמת הכל</button><span class="small muted" id="adaptprog"></span></div>` : ''}
     <div class="tabs"><button data-tab="content" class="${tab === 'content' ? 'on' : ''}">תוכן וסבב</button><button data-tab="screens" class="${tab === 'screens' ? 'on' : ''}">מסכים (${screens.length})</button></div>
@@ -903,14 +948,15 @@ async function groupPage(id) {
           <div class="row nowrap"><span class="dot ${st.cls}"></span><b>${esc(s.name)}</b><span class="spacer"></span><span class="meta">${dims(s.width, s.height)}</span></div>
           ${wrong ? h`<div class="tag warn">גודל שונה מהרשימה (${dims(group.width, group.height)})</div>` : ''}
           <div class="meta">${esc(st.text)}${st.off ? ' · ' + fmtAgo(st.off) : ''}${s.vnnox_name ? ' · ' + esc(s.vnnox_name) : ''}</div>
-          ${ls.showing ? h`<div class="small">מציג: ${esc(ls.showing.creative)}</div>` : ''}
-          ${ls.media ? h`<div class="meta">קבצים ${ls.media.ready}/${ls.media.total}${ls.video_fps != null ? ' · סרטון ' + ls.video_fps + ' פריימים לשנייה' : ''}${ls.errors ? ' · שגיאות ' + ls.errors : ''}</div>` : ''}
-          <div class="row" style="margin-top:8px"><button class="primary" data-a="copy">${ICON.copy}העתק כתובת נגן</button><button data-a="editscreen">עריכה</button><button class="icon danger" data-a="delscreen" title="מחיקה">${ICON.trash}</button></div>
+          <div data-pub></div>
+          ${ls.showing && !s.publish_id ? h`<div class="small">מציג: ${esc(ls.showing.creative)}</div>` : ''}
+          ${ls.media && !s.publish_id ? h`<div class="meta">קבצים ${ls.media.ready}/${ls.media.total}${ls.video_fps != null ? ' · סרטון ' + ls.video_fps + ' פריימים לשנייה' : ''}${ls.errors ? ' · שגיאות ' + ls.errors : ''}</div>` : ''}
+          <div class="row" style="margin-top:8px">${s.vnnox_sn ? h`<button data-a="shot" title="תמונה של מה שמוצג במסך ברגע זה">${ICON.camera}צילום מסך</button>` : ''}<button data-a="editscreen">עריכה</button><button class="icon" data-a="copy" title="העתקת כתובת הנגן">${ICON.copy}</button><button class="icon danger" data-a="delscreen" title="מחיקה">${ICON.trash}</button></div>
         </div>`;
       }).join('')}
         <button class="card addcard" id="addscreen"><span class="plus">${ICON.plus}</span>הוספת מסך</button>
       </div>
-      <p class="small muted">כל מסך מקבל כתובת נגן. ב-Vnnox מדביקים אותה בווידג'ט Webpage על כל המסך, בעמוד אחד באורך 3600 שניות.</p>
+      <p class="small muted">אחרי "הפעלה במסכים" הרשימה נשלחת ישר לנגנים ב-Vnnox, והם מנגנים את הקבצים בעצמם. צריך רק לקשר כל מסך לנגן שלו. הדרך הקודמת עדיין עובדת ברשימה שלא הופעלה: מדביקים את כתובת הנגן בווידג'ט Webpage ב-Vnnox.</p>
     </div>`;
 
   $$('.tabs [data-tab]').forEach((b) => {
@@ -943,6 +989,66 @@ async function groupPage(id) {
   };
   drawPreview(); clearInterval(groupTimer); groupTimer = setInterval(drawPreview, 1000);
 
+  // ---- live playlist: what each screen has, kept fresh while something is on its way
+  let check = null;
+  const drawPub = () => {
+    const bar = $('#pubbar');
+    if (!bar) return;
+    $$('[data-screen]').forEach((el) => {
+      const s = screens.find((x) => x.id === el.dataset.screen), p = publishState(s), shot = shotOf(s);
+      const late = group.live && check && check.stale.includes(s.id) && p && p.cls === 'ok';
+      $('[data-pub]', el).innerHTML = (p ? h`<div class="small"><span class="dot ${late ? 'warn' : p.cls}"></span>${esc(p.text)}${late ? ' · שינוי בדרך' : ''}</div>` : group.live && s.vnnox_sn ? '<div class="small muted">הרשימה בדרך למסך</div>' : '')
+        + (shot ? h`<a class="shot" href="${esc(shot)}" target="_blank" rel="noopener"><img src="${esc(shot)}" alt="צילום מסך"><span class="meta">צולם ב-${fmtDateTime(s.shot_at)}</span></a>` : '');
+    });
+    bar.hidden = !group.live;
+    if (!group.live) return;
+    const problem = check ? check.problems.join('. ') : group.live_problem;
+    const linked = screens.filter((s) => s.vnnox_sn), stale = check ? check.stale : [];
+    const n = { ok: 0, way: 0, off: 0, bad: 0 };
+    for (const s of linked) n[s.publish_state === 'waiting' ? 'off' : s.publish_state === 'failed' ? 'bad' : s.publish_state === 'done' && !stale.includes(s.id) ? 'ok' : 'way']++;
+    const parts = [['ok', 'מעודכנים', 'ok'], ['way', 'בעדכון', 'warn'], ['off', 'מחכים לתקשורת', 'warn'], ['bad', 'נכשלו', 'bad']]
+      .filter(([k]) => n[k]).map(([k, t, cls]) => h`<span class="chip"><span class="dot ${cls}"></span>${n[k]} ${t}</span>`).join('');
+    bar.className = 'card row pubbar' + (problem ? ' notice' : '');
+    bar.innerHTML = h`<span><b>${problem ? 'השינויים לא נשלחים למסכים' : 'פעילה במסכים'}</b><br><span class="small">${problem ? esc(problem) : check && check.empty ? 'אין תוכן פעיל, ולכן המסכים מציגים שחור' : 'כל שינוי מגיע לבד תוך 2-3 דקות'}</span></span>
+      ${parts}<span class="spacer"></span>${!problem && (stale.length || n.bad) ? '<button data-a="now">עדכון עכשיו</button>' : ''}<button class="link small" data-a="stop">הפסקת העדכון</button>`;
+    if ($('[data-a=now]', bar)) $('[data-a=now]', bar).onclick = (e) => syncNow(e.target, false);
+    $('[data-a=stop]', bar).onclick = async () => {
+      if (!(await confirmBox('להפסיק לעדכן את המסכים? הם ימשיכו לנגן את מה שיש בהם עכשיו, גם תוכן שהתאריך שלו נגמר, עד שהרשימה תופעל שוב.'))) return;
+      const { error } = await db.from('groups').update({ live: false }).eq('id', group.id);
+      if (!fail(error, 'שמירה')) route();
+    };
+  };
+  const loadCheck = async () => { check = await callFunction('vnnox-publish', { action: 'check', group_id: group.id }); drawPub(); return check; };
+  const pollPub = async () => {
+    clearTimeout(pubTimer);
+    if (!$('#pubbar')) return; // another page
+    const q = await db.from('screens').select(PUB_COLS).eq('group_id', group.id);
+    if (!q.error) for (const x of q.data) Object.assign(screens.find((s) => s.id === x.id) || {}, x);
+    if (group.live && check && check.stale.length) await loadCheck().catch(() => {}); // did the change go out?
+    drawPub();
+    const busy = screens.some((s) => (publishState(s) || {}).busy), late = group.live && check && !check.problems.length && check.stale.length;
+    if ($('#pubbar') && (busy || late)) pubTimer = setTimeout(pollPub, busy ? 4000 : 15000);
+  };
+  async function syncNow(b, start) {
+    b.disabled = true;
+    try {
+      if (start) {
+        const c = await loadCheck();
+        const why = c.empty && !c.problems.length ? ['אין ברשימה תוכן פעיל עכשיו'] : c.problems;
+        if (why.length) { toast('אי אפשר להפעיל: ' + why.join('. '), 7000); return; }
+        if (!(await liveDialog(group, screens, c))) return;
+      }
+      toast('שולח למסכים...', 60000);
+      const out = await callFunction('vnnox-publish', { action: 'sync', group_id: group.id, start });
+      toast([out.sent ? 'נשלח ל' + (out.sent === 1 ? 'מסך אחד' : '-' + out.sent + ' מסכים') : '', out.waiting ? out.waiting + ' מחכים לתקשורת' : '', out.failed ? out.failed + ' נכשלו' : ''].filter(Boolean).join(' · ') || 'כל המסכים המחוברים מעודכנים', 5000);
+      route();
+    } catch (e) { fail(e, 'שליחה למסכים'); } finally { b.disabled = false; }
+  }
+  if ($('#golive')) $('#golive').onclick = (e) => syncNow(e.currentTarget, true);
+  drawPub();
+  clearTimeout(pubTimer);
+  if (group.live) loadCheck().catch((e) => console.warn('vnnox-publish check', e)).then(pollPub);
+
   // ---- events
   $('#editg').onclick = async () => {
     const f = await formDialog('הגדרות רשימת ניגון', [...playlistFields(group),
@@ -955,7 +1061,7 @@ async function groupPage(id) {
       return;
     }
     const { error } = await db.from('groups').update(playlistRow(f)).eq('id', group.id);
-    if (!fail(error, 'שמירה')) { toast('נשמר. המסכים יתעדכנו תוך כ-2 דקות'); playlistChanged([group.id]); route(); }
+    if (!fail(error, 'שמירה')) { toast('נשמר. המסכים יתעדכנו תוך 2-3 דקות'); playlistChanged([group.id]); route(); }
   };
 
   $('#addslot').onclick = async () => {
@@ -999,7 +1105,7 @@ async function groupPage(id) {
   };
   const addOne = async () => {
     const row = await screenForm('מסך חדש', {});
-    if (!row) return;
+    if (!row || (row.vnnox_sn && !(await joinLive(group, 1)))) return;
     const { error } = await db.from('screens').insert({ group_id: group.id, ...row });
     if (!fail(error && error.code === '23505' && /vnnox_sn/.test(error.message) ? new Error('המספר הסידורי הזה כבר שייך למסך אחר') : error, 'הוספת מסך')) { vnnoxAt = 0; route(); }
   };
@@ -1062,7 +1168,7 @@ async function groupPage(id) {
             && !(await confirmBox(`השינוי יחול על ${sh.length} המקומות של השיבוץ המשותף:\n${sh.map((x) => '• ' + placeName(x)).join('\n')}\n\nלהמשיך?`))) { back(); return; }
           const { error } = await db.from('creatives').update({ [k]: v }).eq('id', c.id);
           if (!fail(error, 'שמירה')) {
-            toast((sh && k !== 'enabled' ? `נשמר ב-${sh.length} מקומות` : 'נשמר') + '. המסכים יתעדכנו תוך כ-2 דקות');
+            toast((sh && k !== 'enabled' ? `נשמר ב-${sh.length} מקומות` : 'נשמר') + '. המסכים יתעדכנו תוך 2-3 דקות');
             playlistChanged(sh && k !== 'enabled' ? sh.map((x) => x.slots && x.slots.group_id) : [group.id]);
             route();
           }
@@ -1074,7 +1180,7 @@ async function groupPage(id) {
         adapt.disabled = true;
         try {
           await adaptCreative(c, group, (t) => { prog.textContent = t; });
-          toast('הקובץ הותאם לרשימה. המסכים יתעדכנו תוך כ-2 דקות', 4000);
+          toast('הקובץ הותאם לרשימה. המסכים יתעדכנו תוך 2-3 דקות', 4000);
           playlistChanged([group.id]);
           route();
         } catch (e) { fail(e, 'התאמה'); adapt.disabled = false; prog.textContent = ''; }
@@ -1114,7 +1220,7 @@ async function groupPage(id) {
     }
     prog.textContent = '';
     if (errors.length) fail(new Error(errors.slice(0, 3).join(' · ')), errors.length + ' קבצים לא הותאמו');
-    else toast(`הותאמו ${ok} קבצים. המסכים יתעדכנו תוך כ-2 דקות`, 4000);
+    else toast(`הותאמו ${ok} קבצים. המסכים יתעדכנו תוך 2-3 דקות`, 4000);
     if (ok) playlistChanged([group.id]);
     route();
   };
@@ -1126,9 +1232,24 @@ async function groupPage(id) {
       try { await navigator.clipboard.writeText(url); toast('הכתובת הועתקה. הדבק אותה בווידג\'ט Webpage ב-Vnnox'); }
       catch (e) { window.prompt('העתק את הכתובת:', url); }
     };
+    const shotBtn = $('[data-a=shot]', tr);
+    if (shotBtn) shotBtn.onclick = async () => {
+      shotBtn.disabled = true;
+      const before = s.shot_at;
+      try {
+        await callFunction('vnnox-publish', { action: 'screenshot', screen_id: s.id });
+        toast('ביקשנו צילום מהמסך. זה לוקח עד 2 דקות', 5000);
+        const until = Date.now() + 150000;
+        while (s.shot_at === before && Date.now() < until && document.body.contains(tr)) {
+          await new Promise((res) => setTimeout(res, 4000));
+          await pollPub();
+        }
+        if (s.shot_at === before && document.body.contains(tr)) toast('הצילום לא הגיע. נסה שוב', 5000);
+      } catch (e) { fail(e, 'צילום מסך'); } finally { shotBtn.disabled = false; }
+    };
     $('[data-a=editscreen]', tr).onclick = async () => {
       const row = await screenForm('עריכת מסך', s);
-      if (!row) return;
+      if (!row || (row.vnnox_sn && row.vnnox_sn !== s.vnnox_sn && !(await joinLive(group, 1)))) return;
       const { error } = await db.from('screens').update(row).eq('id', s.id);
       if (!fail(error && error.code === '23505' && /vnnox_sn/.test(error.message) ? new Error('המספר הסידורי הזה כבר שייך למסך אחר') : error, 'שמירה')) { vnnoxAt = 0; route(); }
     };
@@ -1187,7 +1308,7 @@ async function removeCreative(c, places, placeName, screensHere) {
   }
   const offN = rows.reduce((n, r) => n + r.offline.length, 0);
   const inner = h`<form method="dialog"><h2 style="margin:0">הסרת "${esc(c.name)}"</h2>
-    <div class="small muted">${places ? `זה שיבוץ משותף: הגרפיקה תרד מכל ${rows.length} המקומות האלה, מהמסכים המחוברים תוך כ-2 דקות. כדי להשאיר אותה באחד מהם, קודם נתק אותו מהשיתוף. הקובץ נשאר בבנק.` : 'הגרפיקה תרד מהסלוט הזה, מהמסכים המחוברים תוך כ-2 דקות. רשימות אחרות לא משתנות. הקובץ נשאר בבנק.'}</div>
+    <div class="small muted">${places ? `זה שיבוץ משותף: הגרפיקה תרד מכל ${rows.length} המקומות האלה, מהמסכים המחוברים תוך 2-3 דקות. כדי להשאיר אותה באחד מהם, קודם נתק אותו מהשיתוף. הקובץ נשאר בבנק.` : 'הגרפיקה תרד מהסלוט הזה, מהמסכים המחוברים תוך 2-3 דקות. רשימות אחרות לא משתנות. הקובץ נשאר בבנק.'}</div>
     ${places ? h`<div class="dlist">${rows.map((r) => h`<div class="drow"><span><b>${esc(r.place)}</b>${r.here ? ' <span class="tag">כאן</span>' : ''}
       <span class="meta" style="display:block">${r.screens.length ? 'מסכים: ' + esc(r.screens.join(', ')) : 'אין מסכים ברשימה'}</span>
       ${r.offline.length ? h`<span class="tag warn offline">${esc(r.offline.map(offlineText).join(', '))}</span>` : ''}</span></div>`).join('')}</div>`
@@ -1200,7 +1321,7 @@ async function removeCreative(c, places, placeName, screensHere) {
   if (!ok) return;
   const { error } = await db.from('creatives').delete().in('id', rows.map((r) => r.id));
   if (!error) playlistChanged(places ? places.map((x) => x.slots && x.slots.group_id) : [screensHere.length ? screensHere[0].group_id : c.group_id]);
-  if (!fail(error, 'הסרה')) { toast(`הוסר${places ? ` מ-${rows.length} מקומות` : ' מהסלוט'}. המסכים המחוברים יתעדכנו תוך כ-2 דקות${offN ? `. ${offN} מסכים ללא תקשורת יתעדכנו כשיחזרו לרשת` : ''}`, offN ? 7000 : 4000); route(); }
+  if (!fail(error, 'הסרה')) { toast(`הוסר${places ? ` מ-${rows.length} מקומות` : ' מהסלוט'}. המסכים המחוברים יתעדכנו תוך 2-3 דקות${offN ? `. ${offN} מסכים ללא תקשורת יתעדכנו כשיחזרו לרשת` : ''}`, offN ? 7000 : 4000); route(); }
 }
 
 // ------------------------------------------------------------------ graphics bank
@@ -1336,7 +1457,7 @@ async function assignFromBank(items, onStep, only = null) {
   }
   onStep('');
   if (errors.length) fail(new Error(errors.slice(0, 3).join(' · ') + (errors.length > 3 ? '...' : '')), errors.length + ' גרפיקות לא שובצו');
-  if (n) toast(`נוספו ${n} קריאייטיבים ב-${res.targets.length} רשימות ניגון${!only && res.targets.length > 1 ? ' (שיבוץ משותף)' : ''}. המסכים יתעדכנו תוך כ-2 דקות`, 4000);
+  if (n) toast(`נוספו ${n} קריאייטיבים ב-${res.targets.length} רשימות ניגון${!only && res.targets.length > 1 ? ' (שיבוץ משותף)' : ''}. המסכים יתעדכנו תוך 2-3 דקות`, 4000);
   if (n || errors.length) route();
 }
 
@@ -1390,7 +1511,7 @@ async function deleteMedia(items, uses) {
     const off = await offlineScreensOfMedia(inUse.map((m) => m.id));
     if (off === null) return;
     const offText = off.length ? `\n\nשים לב: ${OFFLINE_WARN}:\n${off.slice(0, 15).map((s) => '• ' + offlineText(s)).join('\n')}${off.length > 15 ? '\n...' : ''}` : '';
-    if (!(await confirmBox(`${inUse.length} מהגרפיקות משובצות עכשיו:\n${where}\n\nהן יירדו מכל הסלוטים ומהמסכים המחוברים (תוך כ-2 דקות), והקבצים יימחקו סופית.${offText}\n\nלהמשיך?`))) return;
+    if (!(await confirmBox(`${inUse.length} מהגרפיקות משובצות עכשיו:\n${where}\n\nהן יירדו מכל הסלוטים ומהמסכים המחוברים (תוך 2-3 דקות), והקבצים יימחקו סופית.${offText}\n\nלהמשיך?`))) return;
   }
   const touched = inUse.length ? await groupsOfMedia(inUse.map((m) => m.id)) : [];
   try {
@@ -1419,14 +1540,14 @@ async function statusPage(params) {
   const groups = Object.fromEntries(g.data.map((x) => [x.id, x]));
   const gf = params.get('g') || '';
   const order = { bad: 0, warn: 1, '': 2, ok: 3 };
-  const rows = s.data.filter((x) => !gf || x.group_id === gf).map((x) => ({ ...x, st: screenState(x) }))
+  const rows = s.data.filter((x) => !gf || x.group_id === gf).map((x) => ({ ...x, st: screenState(x), pub: publishState(x) }))
     .sort((a, b) => order[a.st.cls] - order[b.st.cls] || (b.st.off || 0) - (a.st.off || 0));
   const okN = rows.filter((x) => x.st.cls === 'ok').length;
   app.innerHTML = h`<div class="row"><h1>מצב מסכים</h1><span class="spacer"></span>
       <select id="gf"><option value="">כל רשימות הניגון</option>${g.data.map((x) => h`<option value="${x.id}" ${x.id === gf ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
       <span class="chip"><span class="dot ${rows.length ? (okN === rows.length ? 'ok' : 'warn') : ''}"></span>${okN}/${rows.length} מחוברים</span><button id="refresh">${ICON.refresh}רענון</button></div>
     <p class="small muted">מסך עם מספר סידורי של Vnnox מקבל את מצב התקשורת מ-Vnnox. מסך בלי מספר סידורי: לפי הדיווח של הנגן שלנו כל דקה. "ללא תקשורת" = המסך לא דיווח. ייתכן שהוא עדיין מנגן מהזיכרון המקומי, אבל אין לנו דרך לדעת.</p>
-    <div class="tablewrap"><table class="status"><thead><tr><th>מסך</th><th>רשימת ניגון</th><th>מצב</th><th>דיווח אחרון</th><th>מציג עכשיו</th><th>סרטון</th><th>גרסה</th><th>שגיאה אחרונה</th></tr></thead><tbody>
+    <div class="tablewrap"><table class="status"><thead><tr><th>מסך</th><th>רשימת ניגון</th><th>מצב</th><th>תוכן במסך</th><th>דיווח אחרון</th><th>מציג עכשיו</th><th>סרטון</th><th>גרסה</th><th>שגיאה אחרונה</th></tr></thead><tbody>
     ${rows.map((x) => {
       const ls = x.last_status || {};
       const grp = groups[x.group_id];
@@ -1434,12 +1555,13 @@ async function statusPage(params) {
       return h`<tr><td data-l="מסך"><b>${esc(x.name)}</b>${x.vnnox_name || x.vnnox_sn ? h`<div class="meta">${esc([x.vnnox_name, x.vnnox_sn].filter(Boolean).join(' · '))}</div>` : ''}</td>
         <td data-l="רשימת ניגון"><a href="#/group/${x.group_id}">${esc(grp ? grp.name : '')}</a></td>
         <td data-l="מצב"><span class="dot ${x.st.cls}"></span>${esc(x.st.text)}${x.st.src ? h` <span class="meta">(${x.st.src})</span>` : ''}${x.st.off ? h`<div class="meta">${fmtAgo(x.st.off)} ללא תקשורת</div>` : ''}</td>
+        <td data-l="תוכן במסך" class="small">${x.pub ? h`<span class="dot ${x.pub.cls}"></span>${esc(x.pub.text)}` : '—'}</td>
         <td data-l="דיווח אחרון" class="small">${x.last_seen ? fmtDateTime(x.last_seen) : '—'}</td>
         <td data-l="מציג עכשיו" class="small">${ls.showing ? esc((ls.showing.slot || '') + ': ' + ls.showing.creative) : ''}</td>
         <td data-l="סרטון" class="small">${ls.video_fps != null ? esc(ls.video_fps + ' פריימים לשנייה') : ''}</td>
         <td data-l="גרסה" class="small muted">${esc(ls.v || '')}${ls.media ? h`<div>קבצים ${ls.media.ready}/${ls.media.total}</div>` : ''}</td>
         <td data-l="שגיאה אחרונה" class="small">${lastErr ? h`<span class="bad">${esc(lastErr)}</span>` : ''}${ls.errors ? h`<div class="meta">סה"כ ${ls.errors}</div>` : ''}</td></tr>`;
-    }).join('') || '<tr><td colspan="8" class="muted">אין מסכים.</td></tr>'}</tbody></table></div>`;
+    }).join('') || '<tr><td colspan="9" class="muted">אין מסכים.</td></tr>'}</tbody></table></div>`;
   $('#refresh').onclick = route;
   $('#gf').onchange = (e) => { location.hash = '#/status' + (e.target.value ? '?g=' + e.target.value : ''); };
 }
@@ -1451,7 +1573,7 @@ async function statusPage(params) {
 async function playersPage() {
   app.innerHTML = '<p class="muted">טוען את הנגנים מ-Vnnox...</p>';
   const [pl, g, s] = await Promise.all([vnnoxPlayers(),
-    db.from('groups').select('id,name,width,height').order('name'),
+    db.from('groups').select('id,name,width,height,live').order('name'),
     db.from('screens').select('id,name,group_id,vnnox_sn,vnnox_name,player_key').order('name')]);
   if (fail(g.error || s.error, 'טעינה')) return;
   const players = pl.players;
@@ -1555,6 +1677,7 @@ async function playersPage() {
     if (fresh.length) msg.push(nPl(fresh.length) + (fresh.length === 1 ? ' יתווסף כמסך חדש.' : ' יתווספו כמסכים חדשים.'));
     if (moving.length) msg.push(nPl(moving.length) + (moving.length === 1 ? ' יעבור' : ' יעברו') + ' מרשימה אחרת: ' + moving.slice(0, 5).map((p) => p.name + ' (מ-' + ((groups[screenOf(p).group_id] || {}).name || '') + ')').join(', ') + (moving.length > 5 ? ' ועוד ' + (moving.length - 5) : '') + '. הרשימה הקודמת תפסיק להתנגן עליהם.');
     if (same) msg.push(same + ' כבר ברשימה הזו, ונשארים כמו שהם.');
+    if (grp.live) msg.push('הרשימה פעילה: תוך 2-3 דקות היא תחליף את מה שמתנגן עכשיו בנגנים האלה, גם תוכנית שהוגדרה ידנית ב-Vnnox.');
     if (!(await confirmBox(msg.join('\n')))) return;
     const b = $('#passign'); b.disabled = true; b.textContent = 'משייך...';
     const errors = [];
@@ -1575,7 +1698,7 @@ async function playersPage() {
     else toast('שויכו ' + (created.length + moving.length) + ' נגנים לרשימה "' + grp.name + '"', 4000);
     vnnoxAt = 0;
     if (created.length || moving.length) playlistChanged([grp.id]);
-    if (created.length) await urlsDialog(created, 'מסכים חדשים ברשימה "' + grp.name + '"');
+    if (created.length && !grp.live) await urlsDialog(created, 'מסכים חדשים ברשימה "' + grp.name + '"');
     route();
   };
   $('#pcopy').onclick = () => {
@@ -1648,6 +1771,7 @@ async function addScreensDialog(group) {
   const moving = list.filter((p) => p.screen), fresh = list.filter((p) => !p.screen);
   if (moving.length && !(await confirmBox((moving.length === 1 ? 'נגן אחד כבר משויך לרשימה אחרת ויעבור' : moving.length + ' נגנים כבר משויכים לרשימות אחרות ויעברו') + ' לרשימה "' + group.name + '": '
     + moving.slice(0, 5).map((p) => p.name + ' (מ-' + (gName[p.screen.group_id] || '') + ')').join(', ') + (moving.length > 5 ? ' ועוד ' + (moving.length - 5) : '') + '. הרשימה הקודמת תפסיק להתנגן עליהם.'))) return false;
+  if (!(await joinLive(group, list.length))) return false;
   const errors = [], created = [];
   for (let i = 0; i < fresh.length; i += 100) {
     const rows = fresh.slice(i, i + 100).map((p) => ({ group_id: group.id, name: p.name || p.sn, vnnox_sn: p.sn, vnnox_name: p.name || null }));
@@ -1663,7 +1787,7 @@ async function addScreensDialog(group) {
   else toast('נוספו ' + (created.length + moving.length) + ' מסכים לרשימה', 4000);
   vnnoxAt = 0;
   if (created.length || moving.length) playlistChanged([group.id]);
-  if (created.length) await urlsDialog(created, 'מסכים חדשים ברשימה "' + group.name + '"');
+  if (created.length && !group.live) await urlsDialog(created, 'מסכים חדשים ברשימה "' + group.name + '"');
   return created.length + moving.length > 0;
 }
 

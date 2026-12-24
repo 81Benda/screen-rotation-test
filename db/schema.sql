@@ -754,3 +754,80 @@ begin
       check (start_date is null or end_date is null or end_date > start_date or (end_date = start_date and end_time >= start_time));
   end if;
 end $$;
+
+-- =====================================================================================
+-- v9 (PRD V0.22): live playlists. A live playlist plays on its screens as a native Vnnox
+-- program, and every change in it reaches all its screens by itself (Edge Function vnnox-publish).
+-- =====================================================================================
+
+-- live is switched on once for each playlist, in the admin pages. From then on the server
+-- compares, every minute, what the playlist should play now with what each of its screens got.
+alter table public.groups add column if not exists live boolean not null default false;
+alter table public.groups add column if not exists live_key text;          -- the change seen in the last check; sent when the next check sees the same
+alter table public.groups add column if not exists live_problem text;      -- why the last change was not sent
+alter table public.groups add column if not exists live_lock timestamptz;  -- a check is running since
+
+-- One row for each version of a playlist that was sent to screens.
+create table if not exists public.vnnox_publications (
+  id uuid primary key default gen_random_uuid(),
+  group_id uuid not null references public.groups(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  pages_key text not null,              -- hash of the program: tells what each screen has
+  pages int not null,
+  token text not null default replace(gen_random_uuid()::text, '-', '')  -- in the address Vnnox reports to
+);
+create index if not exists vnnox_publications_group_idx on public.vnnox_publications(group_id, created_at desc);
+alter table public.vnnox_publications enable row level security;
+drop policy if exists admin_read on public.vnnox_publications;
+create policy admin_read on public.vnnox_publications for select to authenticated using (public.is_admin());
+revoke insert, update, delete on public.vnnox_publications from anon, authenticated;
+
+-- What each screen last got. waiting = the player has no connection, and the server sends it
+-- again when it is back; sent; downloading (publish_progress 0-1); done = everything arrived
+-- and the player plays it; failed (publish_error).
+alter table public.screens add column if not exists vnnox_player_id text;
+alter table public.screens add column if not exists publish_id uuid references public.vnnox_publications(id) on delete set null;
+alter table public.screens add column if not exists publish_state text check (publish_state in ('waiting', 'sent', 'downloading', 'done', 'failed'));
+alter table public.screens add column if not exists publish_progress numeric;
+alter table public.screens add column if not exists publish_error text;
+alter table public.screens add column if not exists publish_at timestamptz;
+create index if not exists screens_publish_idx on public.screens(publish_id) where publish_id is not null;
+-- A picture of what the screen shows, on request. Vnnox keeps it for 2 hours.
+alter table public.screens add column if not exists shot_url text;
+alter table public.screens add column if not exists shot_at timestamptz;
+alter table public.screens add column if not exists shot_token text;
+
+-- Size and MD5 of the files, which Vnnox asks for with every program. A path never gets
+-- other content, so each file is read once.
+create table if not exists public.vnnox_files (
+  file_path text primary key,
+  md5 text not null,
+  size_bytes bigint not null
+);
+alter table public.vnnox_files enable row level security;
+revoke all on public.vnnox_files from anon, authenticated;
+
+-- The key the scheduled job (SETUP.md) sends to vnnox-publish. Made here, kept in Vault.
+create extension if not exists supabase_vault with schema vault;
+do $$
+begin
+  if not exists (select 1 from vault.secrets where name = 'vnnox_cron_key') then
+    perform vault.create_secret(replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''), 'vnnox_cron_key');
+  end if;
+end $$;
+create or replace function public.vnnox_cron_key()
+returns text language sql stable security definer set search_path = '' as $$
+  select decrypted_secret from vault.decrypted_secrets where name = 'vnnox_cron_key';
+$$;
+revoke all on function public.vnnox_cron_key() from public, anon, authenticated;
+grant execute on function public.vnnox_cron_key() to service_role;
+
+-- Publications that no screen plays any more are kept for a month (vnnox-publish calls this).
+create or replace function public.vnnox_prune()
+returns void language sql security definer set search_path = '' as $$
+  delete from public.vnnox_publications p
+  where p.created_at < now() - interval '30 days'
+    and not exists (select 1 from public.screens s where s.publish_id = p.id);
+$$;
+revoke all on function public.vnnox_prune() from public, anon, authenticated;
+grant execute on function public.vnnox_prune() to service_role;

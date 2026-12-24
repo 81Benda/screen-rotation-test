@@ -385,3 +385,9 @@ form.card .bad:empty{display:none}
 /* exclusive creative checkbox in the creative fields (PRD V0.17) */
 .fields label.check{flex-direction:row;align-items:center;gap:8px;grid-column:1/-1}
 .fields label.check input{width:auto}
+
+/* ------------------------------------------------------------- publishing to Vnnox */
+.pubbar{margin-bottom:16px;padding:12px 18px}
+.pick-row.off{opacity:.55;cursor:default}
+.shot{display:block;margin-top:6px;text-decoration:none}
+.shot img{display:block;width:100%;max-height:220px;object-fit:contain;background:var(--screen);border-radius:var(--radius-sm)}

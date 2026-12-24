@@ -7,7 +7,7 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.25 · 24.12.2026';
+const ADMIN_VERSION = '1.26 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -808,10 +808,17 @@ async function groupPage(id) {
   const group = gq.data, screens = sq.data, slots = slq.data;
   let creatives = [];
   if (slots.length) {
-    const cq = await db.from('creatives').select('*, media:media!creatives_media_id_fkey(*), variant:media_variants!creatives_variant_id_fkey(width,height,fit)')
+    const cq = await db.from('creatives').select((group.auto_remove ? '*, remove_at' : '*') + ', media:media!creatives_media_id_fkey(*), variant:media_variants!creatives_variant_id_fkey(width,height,fit)')
       .in('slot_id', slots.map((x) => x.id)).order('created_at');
     if (fail(cq.error, 'טעינת קריאייטיבים')) return;
     creatives = cq.data;
+  }
+  // What the server took out of the playlist by itself in the last month (PRD 4.1.2 י).
+  let removed = [];
+  if (group.auto_remove) {
+    const rq = await db.from('auto_removals').select('name,slot_label,removed_at').eq('group_id', id).order('removed_at', { ascending: false }).limit(200);
+    if (fail(rq.error, 'טעינת תוכן שהוסר')) return;
+    removed = rq.data;
   }
   // Shared assignments: every place each one plays (playlist and slot).
   const links = {};
@@ -838,6 +845,7 @@ async function groupPage(id) {
     if (sizeOf(group) && c.media && !adapted(c)) w.push(['bad', 'הקובץ לא מותאם ל-' + dimsText(group.width, group.height) + (c.kind === 'video' ? ' (סרטון לא מכווץ עלול להיתקע במסך)' : '') + '. לחץ "התאמה לרשימה"']);
     if (isOver(c, nowAt)) w.push(['', 'הסתיים']);
     else if (startAt(c) && startAt(c) > nowAt) w.push(['', 'מתחיל ב-' + whenText(c.start_date, c.start_time, '00:00')]);
+    if (c.remove_at) w.push(['warn', 'לא מתנגן. יוסר אוטומטית ב-' + ilDate(dayIL(c.remove_at))]);
     if (c.exclusive) w.push(['ok', 'בלעדי בסלוט' + (c.end_date ? ' עד ' + whenText(c.end_date, c.end_time, '23:59') : '')]);
     else {
       const ex = exclusiveNow(c.slot_id);
@@ -937,6 +945,9 @@ async function groupPage(id) {
       </div>
       <div id="slots">${slots.map(slotHtml).join('') || '<div class="empty"><b>עוד אין סלוטים</b><br>סלוט = מקום בסבב שנמכר למפרסם. הוסף סלוט ואז העלה אליו תמונות או סרטונים.</div>'}</div>
       <button class="big" id="addslot">${ICON.plus}הוספת סלוט</button>
+      ${removed.length ? h`<details class="card" id="removed"><summary>הוסרו אוטומטית בחודש האחרון (${removed.length})</summary>
+        <div class="small muted">הקבצים נשארו בבנק הגרפיקות, ואפשר לשבץ אותם שוב.</div>
+        <div class="dlist">${removed.map((x) => h`<div class="drow"><span>${esc(x.name)}<span class="meta" style="display:block">${x.slot_label ? esc(x.slot_label) + ' · ' : ''}${ilDate(dayIL(x.removed_at))}</span></span></div>`).join('')}</div></details>` : ''}
     </div>
 
     <div data-pane="screens" ${tab === 'screens' ? '' : 'hidden'}>
@@ -1051,7 +1062,9 @@ async function groupPage(id) {
 
   // ---- events
   $('#editg').onclick = async () => {
+    const canAuto = 'auto_remove' in group; // the database has v10
     const f = await formDialog('הגדרות רשימת ניגון', [...playlistFields(group),
+      ...(canAuto ? [{ name: 'auto_remove', label: 'הסרה אוטומטית של תוכן שלא מתנגן חודש (כבוי, או שהתאריך שלו עבר). הקובץ נשאר בבנק', type: 'select', value: group.auto_remove ? 'on' : 'off', options: [['off', 'כבויה'], ['on', 'פעילה']] }] : []),
       { name: 'delete', label: 'למחיקת הרשימה, הסלוטים והמסכים שלה הקלד: מחק (הגרפיקות נשארות בבנק)', placeholder: '' }], 'שמירה',
       'שינוי הגודל משנה גם את המסכים של הרשימה. אחרי שינוי גודל או התאמה, הקבצים יסומנו "לא מותאם" עד ש"התאמת הכל".');
     if (!f) return;
@@ -1060,7 +1073,16 @@ async function groupPage(id) {
       if (!fail(error, 'מחיקה')) location.hash = '#/groups';
       return;
     }
-    const { error } = await db.from('groups').update(playlistRow(f)).eq('id', group.id);
+    const row = playlistRow(f);
+    if (canAuto) row.auto_remove = f.auto_remove === 'on';
+    if (row.auto_remove && !group.auto_remove && slots.length) {
+      // what has been off for a month already goes within the hour: say so first
+      const q = await db.from('creatives').select('name, remove_at').in('slot_id', slots.map((s) => s.id));
+      if (fail(q.error, 'בדיקת תוכן שלא מתנגן')) return;
+      const due = q.data.filter((c) => c.remove_at && Date.parse(c.remove_at) <= Date.now());
+      if (due.length && !(await confirmBox(`התכנים האלה כבר לא מתנגנים חודש, ויוסרו מהרשימה תוך שעה (${due.length}):\n${due.slice(0, 15).map((c) => '• ' + c.name).join('\n')}${due.length > 15 ? '\n...' : ''}\n\nהקבצים נשארים בבנק. להפעיל?`))) return;
+    }
+    const { error } = await db.from('groups').update(row).eq('id', group.id);
     if (!fail(error, 'שמירה')) { toast('נשמר. המסכים יתעדכנו תוך 2-3 דקות'); playlistChanged([group.id]); route(); }
   };
 

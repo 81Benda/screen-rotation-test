@@ -831,3 +831,90 @@ returns void language sql security definer set search_path = '' as $$
 $$;
 revoke all on function public.vnnox_prune() from public, anon, authenticated;
 grant execute on function public.vnnox_prune() to service_role;
+
+-- =====================================================================================
+-- v10 (PRD V0.23): content that has not played for a month leaves the playlist by itself.
+-- =====================================================================================
+-- Switched on for each playlist. Only the creative goes; its file stays in the bank.
+-- There is no record of what played (v4), so "not playing" is worked out from the settings:
+-- the creative or its slot is switched off, or its end date passed. Content whose start is still
+-- ahead, or that only waits for exclusive content in its slot, is not counted.
+alter table public.groups add column if not exists auto_remove boolean not null default false;
+
+-- When the creative last changed in a way that can start or stop it. Rows from before v10 get
+-- the day v10 was installed: when they were switched off is not known, so their month starts there.
+alter table public.creatives add column if not exists state_at timestamptz not null default now();
+
+create or replace function public.creatives_state_at()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  if (new.enabled, new.start_date, new.start_time, new.end_date, new.end_time)
+     is distinct from (old.enabled, old.start_date, old.start_time, old.end_date, old.end_time) then
+    new.state_at := now();
+  end if;
+  return new;
+end $$;
+drop trigger if exists creatives_state_at on public.creatives;
+create trigger creatives_state_at before update on public.creatives
+for each row execute function public.creatives_state_at();
+
+create or replace function public.slots_state_at()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  if new.enabled is distinct from old.enabled then
+    update public.creatives set state_at = now() where slot_id = new.id;
+  end if;
+  return null;
+end $$;
+drop trigger if exists slots_state_at on public.slots;
+create trigger slots_state_at after update of enabled on public.slots
+for each row execute function public.slots_state_at();
+
+-- When a creative will have been off for a month; null = it plays now or is still to start.
+-- The admin pages read it as a column of creatives (select=*,remove_at).
+create or replace function public.remove_at(c public.creatives)
+returns timestamptz language sql stable set search_path = public as $$
+  select case
+    when t.starts > now() then null
+    when c.enabled and s.enabled and (t.ends is null or t.ends > now()) then null
+    else greatest(c.state_at, t.starts, case when t.ends <= now() then t.ends end) + interval '1 month'
+  end
+  from public.slots s,
+    lateral (select (c.start_date + c.start_time) at time zone 'Asia/Jerusalem' as starts,
+                    (c.end_date + c.end_time + interval '1 minute') at time zone 'Asia/Jerusalem' as ends) t
+  where s.id = c.slot_id
+$$;
+revoke all on function public.remove_at(public.creatives) from public, anon;
+grant execute on function public.remove_at(public.creatives) to authenticated, service_role;
+
+-- What was removed, shown in the playlist's page for a month.
+create table if not exists public.auto_removals (
+  id bigserial primary key,
+  group_id uuid not null references public.groups(id) on delete cascade,
+  name text not null,
+  slot_label text,
+  removed_at timestamptz not null default now()
+);
+create index if not exists auto_removals_group_idx on public.auto_removals(group_id, removed_at desc);
+alter table public.auto_removals enable row level security;
+drop policy if exists admin_read on public.auto_removals;
+create policy admin_read on public.auto_removals for select to authenticated using (public.is_admin());
+revoke insert, update, delete on public.auto_removals from anon, authenticated;
+
+create or replace function public.remove_idle_creatives()
+returns int language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  with gone as (
+    delete from public.creatives c using public.slots s, public.groups g
+    where s.id = c.slot_id and g.id = s.group_id and g.auto_remove and public.remove_at(c) <= now()
+    returning g.id as group_id, c.name, s.label
+  )
+  insert into public.auto_removals (group_id, name, slot_label) select group_id, name, label from gone;
+  get diagnostics n = row_count;
+  delete from public.auto_removals where removed_at < now() - interval '1 month';
+  return n;
+end $$;
+revoke all on function public.remove_idle_creatives() from public, anon, authenticated;
+
+select cron.schedule('remove-idle-creatives', '20 * * * *', 'select public.remove_idle_creatives()');

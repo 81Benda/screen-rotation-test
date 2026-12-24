@@ -3,11 +3,11 @@
 // Words: a "group" in the database is a "רשימת ניגון" (playlist) on screen. Every playlist
 // has one screen size, and all previews of it are drawn at that size.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
+import { makeVideo, makeImage, videoFormat, videoFps, VARIANT_QUALITY } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.32 · 24.12.2026';
+const ADMIN_VERSION = '1.33 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -436,7 +436,7 @@ async function probeFile(file) {
       : 'סוג קובץ לא נתמך: ' + file.name + '. אפשר JPG, PNG או MP4');
   }
   const info = isVideo ? await probeVideo(file) : await probeImage(file);
-  if (isVideo) { info.fps = await videoFps(file); info.codec = await videoCodec(file); info.size = file.size; }
+  if (isVideo) { info.fps = await videoFps(file); info.format = await videoFormat(file); info.size = file.size; }
   return { ...info, isVideo };
 }
 
@@ -478,14 +478,17 @@ async function dropFiles(paths) {
 
 // ---- the file the screens of a playlist play (PRD 4.1.2 ו, 4.5)
 // One per graphic and playlist size and fit, shared by playlists of the same size and fit:
-// images drawn at exactly the playlist's size, videos in its shape (at most 1440x810 worth of
-// pixels, 25 fps, no sound). Made in this browser; src = the original file when it is at hand.
+// images drawn at exactly the playlist's size, videos in its shape and size (up to 30 fps, no
+// sound). Made in this browser; src = the original file when it is at hand.
 const variantFit = (g) => ({ width: g.width, height: g.height, fit: fitCss(g) });
 const isAdapted = (v, g) => !!(v && sizeOf(g) && v.width === g.width && v.height === g.height && v.fit === fitCss(g));
+// A video file from before full quality (compress.js). It plays, but a better one can be made.
+const isLowQuality = (kind, v) => kind === 'video' && !!v && v.quality < VARIANT_QUALITY;
 async function ensureVariant(m, g, onStep, src = null) {
   if (!sizeOf(g)) throw new Error('לרשימה "' + g.name + '" אין גודל מסך');
   const t = variantFit(g);
-  const find = () => db.from('media_variants').select('*').eq('media_id', m.id).eq('width', t.width).eq('height', t.height).eq('fit', t.fit).maybeSingle();
+  const find = () => db.from('media_variants').select('*').eq('media_id', m.id).eq('width', t.width).eq('height', t.height).eq('fit', t.fit)
+    .gte('quality', m.kind === 'video' ? VARIANT_QUALITY : 1).order('quality', { ascending: false }).limit(1).maybeSingle();
   let q = await find();
   if (q.error) throw q.error;
   if (q.data) return q.data;
@@ -496,12 +499,12 @@ async function ensureVariant(m, g, onStep, src = null) {
     if (!res.ok) throw new Error('הורדה מהבנק נכשלה (' + res.status + ')');
     file = new File([await res.blob()], m.name + (m.kind === 'video' ? '.mp4' : '.' + (m.file_path.split('.').pop() || 'jpg')), { type: res.headers.get('content-type') || '' });
     info = { width: m.width, height: m.height, duration: m.duration, size: file.size };
-    if (m.kind === 'video') { info.fps = await videoFps(file); info.codec = await videoCodec(file); }
+    if (m.kind === 'video') { info.fps = await videoFps(file); info.format = await videoFormat(file); }
   }
   const label = m.name + ' ל-' + dimsText(t.width, t.height);
-  let out = null, row = { media_id: m.id, ...t, poster_path: null };
+  let out = null, row = { media_id: m.id, ...t, quality: VARIANT_QUALITY, poster_path: null };
   if (m.kind === 'video') {
-    try { out = await makeVideo(file, info, t, (s) => onStep(s + ' · ' + label)); } catch (e) { throw new Error('הכיווץ נכשל, הסרטון לא שובץ: ' + ((e && e.message) || e)); }
+    try { out = await makeVideo(file, info, t, (s) => onStep(s + ' · ' + label)); } catch (e) { throw new Error('הכנת הסרטון נכשלה: ' + ((e && e.message) || e)); }
     const pi = await probeVideo(out);
     Object.assign(row, { file_width: pi.width, file_height: pi.height, duration: pi.duration, size_bytes: out.size });
   } else {
@@ -862,7 +865,7 @@ async function groupPage(id) {
   const group = gq.data, screens = sq.data, slots = slq.data;
   let creatives = [];
   if (slots.length) {
-    const cq = await db.from('creatives').select((group.auto_remove ? '*, remove_at' : '*') + ', media:media!creatives_media_id_fkey(*), variant:media_variants!creatives_variant_id_fkey(width,height,fit)')
+    const cq = await db.from('creatives').select((group.auto_remove ? '*, remove_at' : '*') + ', media:media!creatives_media_id_fkey(*), variant:media_variants!creatives_variant_id_fkey(width,height,fit,quality)')
       .in('slot_id', slots.map((x) => x.id)).order('created_at');
     if (fail(cq.error, 'טעינת קריאייטיבים')) return;
     creatives = cq.data;
@@ -887,7 +890,9 @@ async function groupPage(id) {
   // the original's size, for the "another shape" warnings (the file played has the playlist's size)
   const srcOf = (c) => c.media || c;
   const adapted = (c) => isAdapted(c.variant, group);
+  const lowQ = (c) => adapted(c) && isLowQuality(c.kind, c.variant);
   const unadapted = sizeOf(group) ? creatives.filter((c) => c.media && !adapted(c)) : [];
+  const improvable = creatives.filter((c) => c.media && lowQ(c));
 
   function creativeWarnings(c) {
     const w = [];
@@ -895,7 +900,8 @@ async function groupPage(id) {
     if (distorted(srcOf(c), group)) w.push(['warn', note + ' · ' + distortNote(srcOf(c), group)]);
     else if (note) w.push(['', note]);
     if (c.kind === 'video' && c.play_seconds && c.duration && Number(c.play_seconds) < c.duration - 0.2) w.push(['warn', 'הסרטון ייחתך אחרי ' + c.play_seconds + ' שנ\'']);
-    if (sizeOf(group) && c.media && !adapted(c)) w.push(['bad', 'הקובץ לא מותאם ל-' + dimsText(group.width, group.height) + (c.kind === 'video' ? ' (סרטון לא מכווץ עלול להיתקע במסך)' : '') + '. לחץ "התאמה לרשימה"']);
+    if (sizeOf(group) && c.media && !adapted(c)) w.push(['bad', 'הקובץ לא מותאם ל-' + dimsText(group.width, group.height) + '. לחץ "התאמה לרשימה"']);
+    if (c.media && lowQ(c)) w.push(['warn', 'איכות ישנה. לחץ "שיפור איכות"']);
     if (isOver(c, nowAt)) w.push(['', 'הסתיים']);
     else if (startAt(c) && startAt(c) > nowAt) w.push(['', 'מתחיל ב-' + whenText(c.start_date, c.start_time, '00:00')]);
     if (c.remove_at) w.push(['warn', 'לא מתנגן. יוסר אוטומטית ב-' + ilDate(dayIL(c.remove_at))]);
@@ -943,7 +949,7 @@ async function groupPage(id) {
             <div class="meta">${c.kind === 'video' ? 'סרטון' : 'תמונה'} · ${dims(c.width, c.height)} · ${fmtSize(c.size_bytes)}</div>
             ${shared(c) ? h`<button type="button" class="tag link-tag" data-a="link" title="${esc(shared(c).map(placeName).join('\n'))}">משותף ל-${new Set(shared(c).map((x) => x.slots && x.slots.group_id)).size} רשימות</button>` : ''}
             ${w.length ? h`<div class="tags">${w.map(([cls, t]) => h`<span class="tag ${cls}">${esc(t)}</span>`).join('')}</div>` : ''}
-            ${sizeOf(group) && c.media && !adapted(c) ? '<button data-a="adapt" class="primary wide">התאמה לרשימה</button>' : ''}
+            ${sizeOf(group) && c.media && !adapted(c) ? '<button data-a="adapt" class="primary wide">התאמה לרשימה</button>' : c.media && lowQ(c) ? '<button data-a="adapt" class="wide">שיפור איכות</button>' : ''}
             <details><summary>זמנים ותאריכים</summary>
               <div class="fields">
                 <label>זמן ניגון (שניות)<input type="number" step="0.5" min="1" max="600" data-f="play_seconds" value="${c.play_seconds ?? ''}" placeholder="${playSecs({ ...c, play_seconds: null }, group)} (ברירת מחדל)"></label>
@@ -989,6 +995,7 @@ async function groupPage(id) {
     <div id="pubbar" hidden></div>
     ${sizeOf(group) ? '' : '<div class="card notice">לרשימה הזו עוד אין גודל מסך. קבע אותו ב"הגדרות", כדי שהתצוגות וההתאמה של הגרפיקות יהיו לפי המסך.</div>'}
     ${unadapted.length ? h`<div class="card notice row"><span>${unadapted.length === 1 ? 'קובץ אחד לא מותאם' : unadapted.length + ' קבצים לא מותאמים'} לגודל הרשימה (${dims(group.width, group.height)}, ${FIT_SHORT[fitCss(group)]}). המסכים מנגנים אותם כמו שהם.</span><span class="spacer"></span><button class="primary" id="adaptall">התאמת הכל</button><span class="small muted" id="adaptprog"></span></div>` : ''}
+    ${improvable.length ? h`<div class="card notice row"><span>${improvable.length === 1 ? 'סרטון אחד הוכן' : improvable.length + ' סרטונים הוכנו'} באיכות נמוכה, לפני שהמערכת עברה לאיכות מלאה. הם ממשיכים להתנגן, ואפשר להכין אותם מחדש מהמקור שבבנק.</span><span class="spacer"></span><button class="primary" id="improveall">שיפור איכות</button><span class="small muted" id="improveprog"></span></div>` : ''}
     <div class="tabs"><button data-tab="content" class="${tab === 'content' ? 'on' : ''}">תוכן וסבב</button><button data-tab="screens" class="${tab === 'screens' ? 'on' : ''}">מסכים (${screens.length})</button></div>
 
     <div data-pane="content" ${tab === 'content' ? '' : 'hidden'}>
@@ -1252,7 +1259,7 @@ async function groupPage(id) {
         adapt.disabled = true;
         try {
           await adaptCreative(c, group, (t) => { prog.textContent = t; });
-          toast('הקובץ הותאם לרשימה. המסכים יתעדכנו תוך 2-3 דקות', 4000);
+          toast('הקובץ מוכן. המסכים יתעדכנו תוך 2-3 דקות', 4000);
           playlistChanged([group.id]);
           route();
         } catch (e) { fail(e, 'התאמה'); adapt.disabled = false; prog.textContent = ''; }
@@ -1282,20 +1289,24 @@ async function groupPage(id) {
     };
   });
 
-  if ($('#adaptall')) $('#adaptall').onclick = async () => {
-    const b = $('#adaptall'), prog = $('#adaptprog');
-    b.disabled = true;
-    let ok = 0;
-    const errors = [];
-    for (const c of unadapted) {
-      try { await adaptCreative(c, group, (t) => { prog.textContent = (ok + errors.length + 1) + '/' + unadapted.length + ' · ' + t; }); ok++; } catch (e) { errors.push(c.name + ': ' + ((e && e.message) || e)); }
-    }
-    prog.textContent = '';
-    if (errors.length) fail(new Error(errors.slice(0, 3).join(' · ')), errors.length + ' קבצים לא הותאמו');
-    else toast(`הותאמו ${ok} קבצים. המסכים יתעדכנו תוך 2-3 דקות`, 4000);
-    if (ok) playlistChanged([group.id]);
-    route();
+  // One button for many files: makes the file of each creative in the list, one after the other.
+  const adaptMany = (btn, prog, list) => {
+    if (btn) btn.onclick = async () => {
+      btn.disabled = true;
+      let ok = 0;
+      const errors = [];
+      for (const c of list) {
+        try { await adaptCreative(c, group, (t) => { prog.textContent = (ok + errors.length + 1) + '/' + list.length + ' · ' + t; }); ok++; } catch (e) { errors.push(c.name + ': ' + ((e && e.message) || e)); }
+      }
+      prog.textContent = '';
+      if (errors.length) fail(new Error(errors.slice(0, 3).join(' · ')), errors.length + ' קבצים לא הוכנו');
+      else toast(`${ok === 1 ? 'קובץ אחד מוכן' : ok + ' קבצים מוכנים'}. המסכים יתעדכנו תוך 2-3 דקות`, 4000);
+      if (ok) playlistChanged([group.id]);
+      route();
+    };
   };
+  adaptMany($('#adaptall'), $('#adaptprog'), unadapted);
+  adaptMany($('#improveall'), $('#improveprog'), improvable);
 
   $$('[data-screen]').forEach((tr) => {
     const s = screens.find((x) => x.id === tr.dataset.screen);

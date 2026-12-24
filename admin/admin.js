@@ -7,7 +7,7 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.31 · 24.12.2026';
+const ADMIN_VERSION = '1.32 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -32,6 +32,7 @@ const ICON = {
   up: svg('<path d="m6 15 6-6 6 6"/>'),
   down: svg('<path d="m6 9 6 6 6-6"/>'),
   gear: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
+  close: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
   upload: svg('<path d="M12 15V4M7 9l5-5 5 5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>'),
   copy: svg('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>'),
@@ -1984,6 +1985,26 @@ const datesText = (c) => {
   if (from) return `מ-${from}, ללא תאריך סיום`;
   return to ? `עד ${to}` : 'ללא הגבלת תאריכים';
 };
+const PLAY_MARK = '<span class="playmark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg></span>';
+// The graphic itself, large and in the shape the screens show it: an image, or the video playing.
+// Closes with the X, Esc, a click outside, or the browser's back button.
+function viewCreative(c, group) {
+  const s = sizeOf(group) || sizeOf(c) || { width: 16, height: 9 }, url = esc(mediaUrl(c.file_path)), fit = `style="object-fit:${fitCss(group)}"`;
+  return openDialog(h`<div class="viewhead"><b class="name" title="${esc(c.name)}">${esc(c.name)}</b><button class="icon" data-a="close" aria-label="סגירה" title="סגירה">${ICON.close}</button></div>
+    <div class="viewbox" style="aspect-ratio:${s.width}/${s.height};--ar:${s.width / s.height}">${c.kind === 'video'
+      ? h`<video src="${url}" poster="${esc(thumbOf(c))}" ${fit} controls loop playsinline></video>`
+      : h`<img src="${url}" alt="${esc(c.name)}" ${fit}>`}</div>
+    <p class="small bad" data-err hidden>הקובץ לא נטען. בדוק את החיבור לאינטרנט ונסה שוב.</p>`, (d, done) => {
+    const close = () => done(null), v = $('video', d), media = v || $('img', d);
+    $('[data-a=close]', d).onclick = close;
+    d.addEventListener('mousedown', (e) => { if (e.target === d) close(); }); // the dialog has no padding: only its backdrop is "d" itself
+    window.addEventListener('hashchange', close);
+    d.addEventListener('close', () => { window.removeEventListener('hashchange', close); if (v) v.pause(); });
+    media.onerror = () => { $('[data-err]', d).hidden = false; };
+    // a browser that blocks sound still plays it muted
+    if (v) v.play().catch((e) => { if (e.name === 'NotAllowedError') { v.muted = true; v.play().catch(() => {}); } });
+  }, 'view');
+}
 // Every row of a query, also past the 1000 rows the server returns at a time. page(from, to) builds the query.
 async function allRows(page) {
   const rows = [];
@@ -2038,16 +2059,21 @@ async function nowPage(params) {
       if (key === r.key) continue;
       r.key = key;
       $('[data-count]', r.el).textContent = !items.length ? '' : items.length === 1 ? 'תוכן אחד בשידור' : `${items.length} תכנים בשידור`;
-      $('[data-strip]', r.el).innerHTML = items.map(({ c, slot }) => h`<div class="nowitem">
-          <div class="nowpic">${frame(r.group, thumbOf(c), r.box[0], r.box[1])}</div>
+      $('[data-strip]', r.el).innerHTML = items.map(({ c, slot }) => h`<button class="nowitem" data-c="${c.id}" aria-label="${c.kind === 'video' ? 'הפעלת' : 'הגדלת'} ${esc(c.name)}">
+          <span class="nowpic">${frame(r.group, thumbOf(c), r.box[0], r.box[1], c.kind === 'video' ? PLAY_MARK : '')}</span>
           <b class="name" title="${esc(c.name)}">${esc(c.name)}</b>
-          <div class="small">${datesText(c)}</div>
-          <div class="meta">${esc(slot.label || 'סלוט ' + (r.own.indexOf(slot) + 1))} · ${c.kind === 'video' ? 'סרטון' : 'תמונה'}</div>
-        </div>`).join('') || '<div class="muted small">אין תכנים בשידור כרגע.</div>';
+          <span class="small">${datesText(c)}</span>
+          <span class="meta">${esc(slot.label || 'סלוט ' + (r.own.indexOf(slot) + 1))} · ${c.kind === 'video' ? 'סרטון' : 'תמונה'}</span>
+        </button>`).join('') || '<div class="muted small">אין תכנים בשידור כרגע.</div>';
     }
   };
   // once a minute, so a page left open drops what has ended and adds what has started
   draw(); clearInterval(groupTimer); groupTimer = setInterval(draw, 60000);
+
+  $('#nowrows').onclick = (e) => {
+    const b = e.target.closest('[data-c]');
+    if (b) viewCreative(creatives.find((c) => String(c.id) === b.dataset.c), rows.find((r) => r.el.contains(b)).group);
+  };
 
   // ---- search: typing filters the rows and offers matching names; picking a name leaves only that playlist
   const inp = $('#nq'), list = $('#nqlist');

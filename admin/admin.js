@@ -863,12 +863,11 @@ async function groupPage(id) {
     creatives = cq.data;
   }
   // What the server took out of the playlist by itself in the last month (PRD 4.1.2 י).
-  let removed = [];
-  if (group.auto_remove) {
-    const rq = await db.from('auto_removals').select('name,slot_label,removed_at').eq('group_id', id).order('removed_at', { ascending: false }).limit(200);
-    if (fail(rq.error, 'טעינת תוכן שהוסר')) return;
-    removed = rq.data;
-  }
+  let removed = [], goneScreens = [];
+  const rq = await db.from('auto_removals').select('*').eq('group_id', id).order('removed_at', { ascending: false }).limit(200);
+  if (fail(rq.error, 'טעינת מה שהוסר')) return;
+  if (group.auto_remove) removed = rq.data.filter((x) => x.kind !== 'screen');
+  goneScreens = rq.data.filter((x) => x.kind === 'screen');
   // Shared assignments: every place each one plays (playlist and slot).
   const links = {};
   const linkIds = [...new Set(creatives.map((c) => c.link_id).filter(Boolean))];
@@ -1016,6 +1015,8 @@ async function groupPage(id) {
       }).join('')}
         <button class="card addcard" id="addscreen"><span class="plus">${ICON.plus}</span>הוספת מסך</button>
       </div>
+      ${goneScreens.length ? h`<details class="card"><summary>נגנים שנמחקו מ-Vnnox והוסרו בחודש האחרון (${goneScreens.length})</summary>
+        <div class="dlist">${goneScreens.map((x) => h`<div class="drow"><span>${esc(x.name)}<span class="meta" style="display:block">${ilDate(dayIL(x.removed_at))}</span></span></div>`).join('')}</div></details>` : ''}
       <p class="small muted">אחרי "הפעלה במסכים" הרשימה נשלחת ישר לנגנים ב-Vnnox, והם מנגנים את הקבצים בעצמם. צריך רק לקשר כל מסך לנגן שלו. הדרך הקודמת עדיין עובדת ברשימה שלא הופעלה: מדביקים את כתובת הנגן בווידג'ט Webpage ב-Vnnox.</p>
     </div>`;
 

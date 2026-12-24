@@ -80,17 +80,23 @@ export async function request(host: string, appKey: string, appSecret: string, p
   return body;
 }
 
-// Every player of the account, 100 a page.
-export async function listPlayers(host: string, appKey: string, appSecret: string): Promise<Player[]> {
+// Every player of the account, 100 a page. complete = as many different players arrived as Vnnox
+// says there are. Only then does a player that is not in the list really not exist.
+export async function listAll(host: string, appKey: string, appSecret: string): Promise<{ players: Player[]; complete: boolean }> {
+  let total = 0;
   const rows: any[] = [];
   for (let start = 0; start < 20000; start += 100) {
     const body = await request(host, appKey, appSecret, `/v2/player/list?start=${start}&count=100`);
     const page = Array.isArray(body?.rows) ? body.rows : [];
     rows.push(...page);
-    if (page.length < 100 || rows.length >= Number(body?.total ?? 0)) break;
+    total = Number(body?.total ?? 0);
+    if (page.length < 100 || rows.length >= total) break;
   }
-  return readPlayers(rows);
+  const ids = new Set(rows.map((r) => r?.playerId).filter(Boolean));
+  return { players: readPlayers(rows), complete: total > 0 && ids.size >= total };
 }
+
+export const listPlayers = async (host: string, appKey: string, appSecret: string) => (await listAll(host, appKey, appSecret)).players;
 
 // Serial numbers are compared without case and spaces (Vnnox shows some with a dot at the end).
 export const snKey = (sn: unknown) => String(sn ?? '').trim().toLowerCase();

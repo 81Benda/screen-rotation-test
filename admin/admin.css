@@ -63,6 +63,8 @@ bdi{font-variant-numeric:tabular-nums}
 .spacer{flex:1}
 .hero{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px 16px;margin-bottom:24px}
 .hero > div:first-child{max-width:680px}
+.hero:has(> .hero-actions){flex-wrap:nowrap}
+.hero-actions{flex:none}
 .hero .muted.small{font-size:14px;line-height:1.6}
 .hero .chips{margin-top:10px}
 main > .row:first-child{margin-bottom:8px}
@@ -349,6 +351,8 @@ label.pl-row{cursor:pointer}
   main{padding:16px 12px 40px}
   h1{font-size:22px}
   .hero{margin-bottom:18px}
+  .hero:has(> .hero-actions){flex-wrap:wrap}
+  .hero-actions{flex:0 1 auto}
   .hero > .spacer{display:none}
   .card,.slot{padding:14px}
   .tiles{grid-template-columns:1fr 1fr;gap:10px}

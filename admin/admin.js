@@ -7,7 +7,7 @@ import { makeVideo, makeImage, videoCodec, videoFps } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.23 · 22.12.2026';
+const ADMIN_VERSION = '1.24 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -586,16 +586,17 @@ async function applyAssign(items, res, variants, { shared = false, label = items
 // Upload files to the bank and, optionally, to playlists: each file goes to the bank, then
 // a file is made for each playlist size, then it is assigned. A file that fails at any step is
 // not assigned and is listed with "נסה שוב". only: {groupId, slotId} = from a slot, to that
-// playlist alone; otherwise several playlists make a shared assignment.
-async function uploadToPlaylists(files, onStep, only = null) {
+// playlist alone; otherwise several playlists make a shared assignment. bankOnly: straight to
+// the bank, without asking about playlists.
+async function uploadToPlaylists(files, onStep, only = null, { bankOnly = false } = {}) {
   const probed = [];
   for (const file of Array.from(files || [])) {
     try { onStep('בודק ' + file.name); probed.push({ file, info: await probeFile(file) }); } catch (e) { fail(e, file.name); }
   }
   onStep('');
   if (!probed.length) return 0;
-  const previews = probed.map((p) => { const b = p.file.type.startsWith('image/') ? p.file : p.info.poster; return b ? URL.createObjectURL(b) : ''; });
-  const res = await assignDialog(probed.map((p, i) => ({ name: baseName(p.file.name), width: p.info.width, height: p.info.height, src: previews[i] })), 'העלאה ושיבוץ', { allowEmpty: !only, okText: 'העלאה', only });
+  const previews = bankOnly ? [] : probed.map((p) => { const b = p.file.type.startsWith('image/') ? p.file : p.info.poster; return b ? URL.createObjectURL(b) : ''; });
+  const res = bankOnly ? { targets: [] } : await assignDialog(probed.map((p, i) => ({ name: baseName(p.file.name), width: p.info.width, height: p.info.height, src: previews[i] })), 'העלאה ושיבוץ', { allowEmpty: !only, okText: 'העלאה', only });
   previews.forEach((u) => u && URL.revokeObjectURL(u));
   if (!res) return 0;
   const groups = res.targets.map((t) => t.group);
@@ -613,7 +614,7 @@ async function uploadToPlaylists(files, onStep, only = null) {
   }
   onStep('');
   let n = done.length;
-  if (failed.length) n += await failedUploads(failed, processOne, onStep, done.length);
+  if (failed.length) n += await failedUploads(failed, processOne, onStep, done.length, !groups.length);
   const notes = [...new Set(done.flatMap((m) => groups.map((g) => distortNote(m, g) || fitNote(m, g)).filter(Boolean)))];
   const loud = done.some((m) => groups.some((g) => distorted(m, g)));
   if (done.length) toast(`נשמרו ${done.length} קבצים בבנק${groups.length ? ` ושובצו ב-${groups.length} רשימות ניגון${!only && groups.length > 1 ? ' (שיבוץ משותף)' : ''}` : ''}${notes.length ? '. ' + notes.join(' · ') : ''}`, loud ? 10000 : notes.length ? 7000 : 4000);
@@ -622,11 +623,13 @@ async function uploadToPlaylists(files, onStep, only = null) {
 
 // Files that did not upload, or whose playlist file could not be made: each with its error and
 // "נסה שוב", which goes on from where that file stopped, to the same playlists, slots and
-// settings. The other files are already saved. Resolves to how many were saved on retry.
-function failedUploads(failed, processOne, onStep, okCount) {
+// settings. The other files are already saved. bankOnly: no playlists were chosen.
+// Resolves to how many were saved on retry.
+function failedUploads(failed, processOne, onStep, okCount, bankOnly = false) {
+  const verb = bankOnly ? ['הועלה', 'הועלו'] : ['שובץ', 'שובצו'];
   const msg = (e) => (e && e.message) || String(e);
-  const inner = h`<form method="dialog"><h2 style="margin:0">${failed.length === 1 ? 'קובץ אחד לא שובץ' : failed.length + ' קבצים לא שובצו'}</h2>
-    <div class="small muted">${okCount ? okCount + ' קבצים אחרים נשמרו. ' : ''}הקבצים האלה לא שובצו${failed.some((f) => !f.media) ? ', ומה שלא הועלה לא נכנס לבנק' : ''}.</div>
+  const inner = h`<form method="dialog"><h2 style="margin:0">${failed.length === 1 ? 'קובץ אחד לא ' + verb[0] : failed.length + ' קבצים לא ' + verb[1]}</h2>
+    <div class="small muted">${okCount ? okCount + ' קבצים אחרים נשמרו. ' : ''}הקבצים האלה לא ${verb[1]}${!bankOnly && failed.some((f) => !f.media) ? ', ומה שלא הועלה לא נכנס לבנק' : ''}.</div>
     <div class="dlist">${failed.map((f, i) => h`<div class="drow" data-i="${i}"><span style="flex:1"><b>${esc(f.file.name)}</b>
       <span class="small bad" data-msg style="display:block">${esc(msg(f.error))}</span></span>
       <button type="button" data-retry>נסה שוב</button></div>`).join('')}</div>
@@ -1229,7 +1232,8 @@ async function bankPage() {
   app.innerHTML = h`<div class="hero"><div><h1>בנק גרפיקות</h1>
       <div class="muted small">כל קובץ שעלה למערכת נמצא כאן פעם אחת, גם אם הוא משובץ בכמה סלוטים. משבצים מכאן בלי להעלות שוב. שיבוץ מכאן ליותר מרשימה אחת הוא שיבוץ משותף.</div></div>
       <span class="spacer"></span>
-      <label class="btn primary">${ICON.upload}העלאה ושיבוץ לכמה רשימות<input type="file" accept="${ACCEPT}" multiple hidden id="bup"></label></div>
+      <div class="row hero-actions"><label class="btn primary">${ICON.upload}העלאה לבנק<input type="file" accept="${ACCEPT}" multiple hidden id="bupbank"></label>
+      <label class="btn">${ICON.upload}העלאה ושיבוץ לכמה רשימות<input type="file" accept="${ACCEPT}" multiple hidden id="bup"></label></div></div>
     <div class="progress small" id="bprog"></div>
     <div class="card toolbar">
       <input type="search" id="fq" placeholder="חיפוש לפי שם, למשל ברוסטר" value="${esc(F.q)}">
@@ -1285,7 +1289,7 @@ async function bankPage() {
       : '<div class="empty"><b>עוד לא הועלו גרפיקות</b><br><label class="btn primary">העלאה<input type="file" accept="' + ACCEPT + '" multiple hidden data-up></label></div>');
     drawBar(list);
     if ($('[data-clear]')) $('[data-clear]').onclick = () => $('#fclear').click();
-    if ($('[data-up]')) $('[data-up]').onchange = (e) => $('#bup').onchange(e);
+    if ($('[data-up]')) $('[data-up]').onchange = (e) => $('#bupbank').onchange(e);
     $$('[data-m]').forEach((el) => {
       const m = media.find((x) => x.id === el.dataset.m);
       $('[data-sel]', el).onchange = (e) => { e.target.checked ? selected.add(m.id) : selected.delete(m.id); el.classList.toggle('sel', e.target.checked); drawBar(list); };
@@ -1303,11 +1307,13 @@ async function bankPage() {
   const bind = (id, key, ev = 'onchange') => { $(id)[ev] = (e) => { F[key] = e.target.value; draw(); }; };
   bind('#fq', 'q', 'oninput'); bind('#fkind', 'kind'); bind('#fsize', 'size'); bind('#fuse', 'use'); bind('#ffrom', 'from'); bind('#fto', 'to');
   $('#fclear').onclick = () => { bankFilter = { q: '', kind: '', size: '', from: '', to: '', use: '' }; route(); };
-  $('#bup').onchange = async (e) => {
-    const n = await uploadToPlaylists(e.target.files, (t) => { $('#bprog').textContent = t; });
+  const upload = (bankOnly) => async (e) => {
+    const n = await uploadToPlaylists(e.target.files, bstep, null, { bankOnly });
     e.target.value = '';
     if (n) route();
   };
+  $('#bupbank').onchange = upload(true);
+  $('#bup').onchange = upload(false);
   draw();
 }
 

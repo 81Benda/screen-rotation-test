@@ -918,3 +918,41 @@ end $$;
 revoke all on function public.remove_idle_creatives() from public, anon, authenticated;
 
 select cron.schedule('remove-idle-creatives', '20 * * * *', 'select public.remove_idle_creatives()');
+
+-- =====================================================================================
+-- v11 (PRD V0.25): a player that was deleted in Vnnox leaves its playlist by itself.
+-- =====================================================================================
+-- When the player was first not found in the full list of the Vnnox account. null = it is there.
+alter table public.screens add column if not exists vnnox_missing_since timestamptz;
+-- auto_removals also keeps the screens that were removed.
+alter table public.auto_removals add column if not exists kind text not null default 'creative' check (kind in ('creative', 'screen'));
+
+-- vnnox-status calls this with the serial numbers of every player of the account, and only when
+-- the whole list arrived. A player with no connection is still in the list, so it stays.
+-- A screen is deleted (like "ביטול שיוך" in the admin pages) when a second check, at least 4
+-- minutes later, doesn't find its player either. When more than half of the screens disappear
+-- together it is more likely a wrong key or a fault in Vnnox, so that waits a day.
+create or replace function public.vnnox_remove_gone(p_sns text[])
+returns int language plpgsql security definer set search_path = public as $$
+declare n int; linked int; missing int;
+begin
+  if coalesce(cardinality(p_sns), 0) = 0 then return 0; end if;
+  update public.screens s set vnnox_missing_since = case when x.gone then now() end
+  from (select id, lower(btrim(vnnox_sn)) <> all (select lower(btrim(t)) from unnest(p_sns) t) as gone
+        from public.screens where vnnox_sn is not null) x
+  where x.id = s.id and x.gone = (s.vnnox_missing_since is null);
+  select count(*), count(vnnox_missing_since) into linked, missing from public.screens where vnnox_sn is not null;
+  with gone as (
+    delete from public.screens
+    where vnnox_sn is not null and vnnox_missing_since <= now()
+      - case when missing > 3 and missing * 2 > linked then interval '1 day' else interval '4 minutes' end
+    returning group_id, name
+  ), log as (
+    insert into public.auto_removals (group_id, name, kind)
+    select group_id, name, 'screen' from gone where group_id is not null
+  )
+  select count(*) into n from gone;
+  return n;
+end $$;
+revoke all on function public.vnnox_remove_gone(text[]) from public, anon, authenticated;
+grant execute on function public.vnnox_remove_gone(text[]) to service_role;

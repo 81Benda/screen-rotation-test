@@ -128,6 +128,20 @@
 
 מריצים שוב את כל `db/schema.sql` ב-SQL Editor. הקובץ רק מוסיף, וההסרה כבויה בכל הרשימות עד שמפעילים אותה ב**הגדרות** של הרשימה. הבדיקה רצה פעם בשעה (pg_cron, `remove-idle-creatives`).
 
+### עדכון לגרסה 11 (נגן שנמחק ב-Vnnox יוצא מהרשימה, PRD V0.25)
+
+1. מריצים שוב את כל `db/schema.sql` ב-SQL Editor. הקובץ רק מוסיף.
+2. מעלים שוב את הפונקציה: `supabase functions deploy vnnox-status`.
+3. מפעילים את התוסף `pg_net`, ומריצים ב-SQL Editor (עם כתובת הפרויקט וה-anon key מ-`config.js`). זה מחליף את התזמון של `vnnox-status` מגרסה 7:
+   ```sql
+   select cron.schedule('vnnox-status', '*/5 * * * *', $$
+     select net.http_post(
+       url := 'https://<project>.supabase.co/functions/v1/vnnox-status',
+       headers := jsonb_build_object('Content-Type', 'application/json', 'Authorization', 'Bearer <anon key>', 'x-cron-key', public.vnnox_cron_key()),
+       body := '{}'::jsonb, timeout_milliseconds := 60000)
+   $$);
+   ```
+
 ## 3. הגדרה ב-Vnnox (פעם אחת לכל מסך)
 
 1. יוצרים תוכנית עם **עמוד אחד** ובו ווידג'ט **Webpage** על כל שטח המסך.

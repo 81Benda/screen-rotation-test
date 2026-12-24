@@ -980,3 +980,198 @@ alter table public.media_variants add column if not exists quality int not null 
 alter table public.media_variants drop constraint if exists media_variants_media_id_width_height_fit_key;
 alter table public.media_variants drop constraint if exists media_variants_size_quality_key;
 alter table public.media_variants add constraint media_variants_size_quality_key unique (media_id, width, height, fit, quality);
+
+-- =====================================================================================
+-- v14 (PRD V0.31): clients ("ניהול סניפים"), folders in the graphics bank, and publishing a whole
+-- folder to many playlists at once ("העלאה חכמה").
+-- =====================================================================================
+
+-- A client has screens, playlists and graphics. Deleting a client deletes none of them: they
+-- stay in the system with no client.
+create table if not exists public.clients (
+  id uuid primary key default gen_random_uuid(),
+  name text not null check (btrim(name) <> ''),
+  created_at timestamptz not null default now()
+);
+create unique index if not exists clients_name_idx on public.clients(lower(btrim(name)));
+
+-- A folder of graphics in one client's bank. Deleting it leaves its graphics in the bank.
+create table if not exists public.media_folders (
+  id uuid primary key default gen_random_uuid(),
+  client_id uuid not null references public.clients(id) on delete cascade,
+  name text not null check (btrim(name) <> ''),
+  created_at timestamptz not null default now()
+);
+create unique index if not exists media_folders_name_idx on public.media_folders(client_id, lower(btrim(name)));
+
+alter table public.groups add column if not exists client_id uuid references public.clients(id) on delete set null;
+alter table public.groups add column if not exists branch text;  -- שם הסניף
+alter table public.groups add column if not exists region text;  -- אזור בארץ
+alter table public.screens add column if not exists client_id uuid references public.clients(id) on delete set null;
+alter table public.media add column if not exists client_id uuid references public.clients(id) on delete set null;
+alter table public.media add column if not exists folder_id uuid references public.media_folders(id) on delete set null;
+create index if not exists groups_client_idx on public.groups(client_id) where client_id is not null;
+create index if not exists screens_client_idx on public.screens(client_id) where client_id is not null;
+create index if not exists media_client_idx on public.media(client_id, folder_id) where client_id is not null;
+
+alter table public.clients enable row level security;
+alter table public.media_folders enable row level security;
+drop policy if exists admin_all on public.clients;
+create policy admin_all on public.clients for all to authenticated using (public.is_admin()) with check (public.is_admin());
+drop policy if exists admin_all on public.media_folders;
+create policy admin_all on public.media_folders for all to authenticated using (public.is_admin()) with check (public.is_admin());
+
+-- A screen in a client's playlist is that client's screen. With no playlist (or one with no
+-- client) it keeps the client it was given.
+create or replace function public.screens_client()
+returns trigger language plpgsql set search_path = public as $$
+declare c uuid;
+begin
+  select client_id into c from public.groups where id = new.group_id;
+  if c is not null then new.client_id := c; end if;
+  return new;
+end $$;
+drop trigger if exists screens_client on public.screens;
+create trigger screens_client before insert or update of group_id, client_id on public.screens
+for each row execute function public.screens_client();
+
+-- A playlist that gets a client brings its screens, and its graphics that have no client yet.
+create or replace function public.groups_client()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  if new.client_id is not null and new.client_id is distinct from old.client_id then
+    update public.screens set client_id = new.client_id where group_id = new.id;
+    update public.media m set client_id = new.client_id
+    where m.client_id is null and exists (
+      select 1 from public.creatives c join public.slots s on s.id = c.slot_id where c.media_id = m.id and s.group_id = new.id);
+  end if;
+  return null;
+end $$;
+drop trigger if exists groups_client on public.groups;
+create trigger groups_client after update of client_id on public.groups
+for each row execute function public.groups_client();
+
+-- A graphic with no client that is assigned to a client's playlist becomes that client's.
+create or replace function public.creatives_media_client()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  update public.media m set client_id = g.client_id
+  from public.slots s join public.groups g on g.id = s.group_id
+  where m.id = new.media_id and m.client_id is null and s.id = new.slot_id and g.client_id is not null;
+  return null;
+end $$;
+drop trigger if exists creatives_media_client on public.creatives;
+create trigger creatives_media_client after insert on public.creatives
+for each row execute function public.creatives_media_client();
+
+-- A graphic is always in a folder of its own client.
+create or replace function public.media_folder_client()
+returns trigger language plpgsql set search_path = public as $$
+declare c uuid;
+begin
+  if new.folder_id is null then return new; end if;
+  select client_id into c from public.media_folders where id = new.folder_id;
+  if c is distinct from new.client_id then
+    if tg_op = 'INSERT' or new.folder_id is distinct from old.folder_id then new.client_id := c;
+    else new.folder_id := null; end if;
+  end if;
+  return new;
+end $$;
+drop trigger if exists media_folder_client on public.media;
+create trigger media_folder_client before insert or update of folder_id, client_id on public.media
+for each row execute function public.media_folder_client();
+
+-- auto: a slot that goes when it is left empty: one that a smart upload made, or one whose content
+-- is on its way out because the playlist was replaced.
+alter table public.slots add column if not exists auto boolean not null default false;
+-- drop_after_end: replaced by content that starts later. It plays until then, and is then deleted
+-- (drop_ended_creatives), not only ended.
+alter table public.creatives add column if not exists drop_after_end boolean not null default false;
+
+-- Publishes graphics to playlists, all or nothing: a new slot at the end of the playlist for each
+-- graphic. p_targets: [{"group_id", "items": [{"media_id", "variant_id"}]}]. The same graphic in
+-- several playlists is one shared assignment (link_id). Returns how many creatives were made.
+-- p_replace ("מחליף את רשימת הניגון"): everything that was in these playlists is deleted from them;
+-- the graphics stay in the bank. When the new content starts later, the old one plays until then.
+create or replace function public.smart_publish(p_targets jsonb, p_replace boolean,
+  p_start_date date default null, p_start_time time default null, p_end_date date default null, p_end_time time default null)
+returns int language plpgsql set search_path = public as $$
+declare n int := 0; t record; g public.groups; m public.media; v public.media_variants; pos int; sid uuid; links jsonb;
+  gids uuid[]; starts timestamp := p_start_date + coalesce(p_start_time, '00:00');
+begin
+  if not public.is_admin() then
+    raise exception 'permission denied: only a system admin can publish' using errcode = '42501';
+  end if;
+  select coalesce(jsonb_object_agg(media_id, gen_random_uuid()), '{}') into links from (
+    select i->>'media_id' as media_id from jsonb_array_elements(p_targets) x, jsonb_array_elements(x->'items') i
+    group by 1 having count(*) > 1) l;
+  if p_replace then
+    -- a playlist with nothing to put in it would only be emptied
+    select array_agg((x->>'group_id')::uuid) into gids from jsonb_array_elements(p_targets) x where jsonb_array_length(x->'items') > 0;
+    if starts at time zone 'Asia/Jerusalem' > now() then
+      delete from public.creatives c using public.slots s
+      where s.id = c.slot_id and s.group_id = any(gids) and c.start_date + c.start_time >= starts;
+      -- link_id goes first: the same graphic in other playlists keeps its dates
+      update public.creatives c set link_id = null, drop_after_end = true,
+        end_date = case when c.end_date + c.end_time < starts then c.end_date else (starts - interval '1 minute')::date end,
+        end_time = case when c.end_date + c.end_time < starts then c.end_time else (starts - interval '1 minute')::time end
+      from public.slots s where s.id = c.slot_id and s.group_id = any(gids);
+      update public.slots set auto = true where group_id = any(gids);
+      delete from public.slots s where s.group_id = any(gids) and not exists (select 1 from public.creatives c where c.slot_id = s.id);
+    else
+      delete from public.slots where group_id = any(gids);
+    end if;
+  end if;
+  for t in select (x.value->>'group_id')::uuid as group_id, (i.value->>'media_id')::uuid as media_id, (i.value->>'variant_id')::uuid as variant_id
+           from jsonb_array_elements(p_targets) with ordinality x(value, a), jsonb_array_elements(x.value->'items') with ordinality i(value, b)
+           order by x.a, i.b loop
+    select * into g from public.groups where id = t.group_id;
+    if not found then raise exception 'רשימת הניגון כבר לא קיימת'; end if;
+    select * into m from public.media where id = t.media_id;
+    if not found then raise exception 'הגרפיקה כבר לא בבנק'; end if;
+    select * into v from public.media_variants where id = t.variant_id and media_id = t.media_id;
+    if not found or (v.width, v.height, v.fit) is distinct from (g.width, g.height, g.fit) then
+      raise exception 'הקובץ של "%" לא מתאים לגודל הרשימה "%"', m.name, g.name using errcode = '23514';
+    end if;
+    select coalesce(max(position), 0) + 1 into pos from public.slots where group_id = g.id;
+    insert into public.slots (group_id, position, label, auto) values (g.id, pos, m.name, true) returning id into sid;
+    insert into public.creatives (slot_id, media_id, variant_id, link_id, name, kind, file_path, start_date, start_time, end_date, end_time)
+    values (sid, m.id, v.id, (links->>m.id::text)::uuid, m.name, m.kind, m.file_path,
+      p_start_date, coalesce(p_start_time, '00:00'), p_end_date, coalesce(p_end_time, '23:59'));
+    n := n + 1;
+  end loop;
+  return n;
+end $$;
+revoke all on function public.smart_publish(jsonb, boolean, date, time, date, time) from public, anon;
+grant execute on function public.smart_publish(jsonb, boolean, date, time, date, time) to authenticated;
+
+-- Takes creatives off their playlists, with the smart upload slots they leave empty.
+create or replace function public.remove_creatives(p_ids uuid[])
+returns int language plpgsql set search_path = public as $$
+declare n int; sids uuid[];
+begin
+  if not public.is_admin() then
+    raise exception 'permission denied: only a system admin can remove content' using errcode = '42501';
+  end if;
+  with gone as (delete from public.creatives where id = any(p_ids) returning slot_id)
+  select count(*), array_agg(distinct slot_id) into n, sids from gone;
+  delete from public.slots s where s.id = any(sids) and s.auto and not exists (select 1 from public.creatives c where c.slot_id = s.id);
+  return n;
+end $$;
+revoke all on function public.remove_creatives(uuid[]) from public, anon;
+grant execute on function public.remove_creatives(uuid[]) to authenticated;
+
+-- Replaced content whose time is over leaves its playlist, with its slot.
+create or replace function public.drop_ended_creatives()
+returns int language plpgsql security definer set search_path = public as $$
+declare n int; sids uuid[];
+begin
+  with gone as (
+    delete from public.creatives where drop_after_end
+      and (end_date + end_time + interval '1 minute') at time zone 'Asia/Jerusalem' <= now() returning slot_id)
+  select count(*), array_agg(distinct slot_id) into n, sids from gone;
+  delete from public.slots s where s.id = any(sids) and s.auto and not exists (select 1 from public.creatives c where c.slot_id = s.id);
+  return n;
+end $$;
+revoke all on function public.drop_ended_creatives() from public, anon, authenticated;
+select cron.schedule('drop-ended-creatives', '*/5 * * * *', 'select public.drop_ended_creatives()');

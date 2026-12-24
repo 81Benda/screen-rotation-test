@@ -116,6 +116,10 @@ begin
       'server_time', floor(extract(epoch from clock_timestamp()) * 1000));
   end if;
   select * into g from public.groups where id = s.group_id;
+  if not found then  -- v12: no playlist. The player goes on with what it has.
+    return jsonb_build_object('error', 'screen has no playlist',
+      'server_time', floor(extract(epoch from clock_timestamp()) * 1000));
+  end if;
 
   select jsonb_build_object(
     'screen', jsonb_build_object('id', s.id, 'name', s.name, 'width', s.width, 'height', s.height),
@@ -956,3 +960,12 @@ begin
 end $$;
 revoke all on function public.vnnox_remove_gone(text[]) from public, anon, authenticated;
 grant execute on function public.vnnox_remove_gone(text[]) to service_role;
+
+-- =====================================================================================
+-- v12 (PRD V0.26): deleting a playlist only unassigns its screens. They stay, with their
+-- history, with no playlist (group_id null) until they are assigned to another one.
+-- =====================================================================================
+alter table public.screens alter column group_id drop not null;
+alter table public.screens drop constraint if exists screens_group_id_fkey;
+alter table public.screens add constraint screens_group_id_fkey
+  foreign key (group_id) references public.groups(id) on delete set null;

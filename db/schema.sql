@@ -947,9 +947,11 @@ begin
     where vnnox_sn is not null and vnnox_missing_since <= now()
       - case when missing > 3 and missing * 2 > linked then interval '1 day' else interval '4 minutes' end
     returning group_id, name
+  ), log as (
+    insert into public.auto_removals (group_id, name, kind)
+    select group_id, name, 'screen' from gone where group_id is not null
   )
-  insert into public.auto_removals (group_id, name, kind) select group_id, name, 'screen' from gone;
-  get diagnostics n = row_count;
+  select count(*) into n from gone;
   return n;
 end $$;
 revoke all on function public.vnnox_remove_gone(text[]) from public, anon, authenticated;

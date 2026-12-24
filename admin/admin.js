@@ -3,11 +3,12 @@
 // Words: a "group" in the database is a "רשימת ניגון" (playlist) on screen. Every playlist
 // has one screen size, and all previews of it are drawn at that size.
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+import { scanFolder } from './smart.js';
 import { makeVideo, makeImage, videoFormat, videoFps, VARIANT_QUALITY } from './compress.js';
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.33 · 24.12.2026';
+const ADMIN_VERSION = '1.34 · 24.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -32,6 +33,7 @@ const ICON = {
   up: svg('<path d="m6 15 6-6 6 6"/>'),
   down: svg('<path d="m6 9 6 6 6-6"/>'),
   gear: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
+  folder: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
   close: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
   upload: svg('<path d="M12 15V4M7 9l5-5 5 5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>'),
@@ -441,8 +443,9 @@ async function probeFile(file) {
 }
 
 // Puts the original file in the bank (storage + media row) and returns the media row. What
-// the screens play is made from it for each playlist size (ensureVariant).
-async function storeMedia(file, info, onStep) {
+// the screens play is made from it for each playlist size (ensureVariant). owner: {client_id,
+// folder_id} when it goes into a client's bank.
+async function storeMedia(file, info, onStep, owner = {}) {
   const isVideo = info.isVideo;
   const id = uuid();
   const ext = isVideo ? 'mp4' : (file.name.split('.').pop() || 'jpg').toLowerCase();
@@ -458,7 +461,7 @@ async function storeMedia(file, info, onStep) {
   }
   const row = {
     name: baseName(file.name), kind: isVideo ? 'video' : 'image', file_path: path, poster_path: posterPath,
-    width: info.width, height: info.height, duration: isVideo ? info.duration : null, size_bytes: file.size,
+    width: info.width, height: info.height, duration: isVideo ? info.duration : null, size_bytes: file.size, ...owner,
   };
   const res = await db.from('media').insert(row).select().single();
   if (res.error) { await dropFiles([path, posterPath].filter(Boolean)); throw res.error; }
@@ -545,10 +548,11 @@ function creativeRows(items, slotId, group, settings, variants, links) {
 // Choose playlists, a slot in each (or a new one), and the settings that apply to all of them.
 // items: [{name,width,height,src}]. Returns {targets:[{group,slot}], settings} or null.
 // only: {groupId, slotId}: upload or bank pick from a slot, to that playlist alone (PRD 4.1.2 א).
-async function assignDialog(items, title, { allowEmpty = false, okText = 'שיבוץ', only = null } = {}) {
+// client: only this client's playlists.
+async function assignDialog(items, title, { allowEmpty = false, okText = 'שיבוץ', only = null, client = null } = {}) {
   const [gq, sq] = await Promise.all([db.from('groups').select('*').order('name'), db.from('slots').select('id,group_id,position,label').order('position')]);
   if (fail(gq.error || sq.error, 'טעינה')) return null;
-  const groups = only ? gq.data.filter((g) => g.id === only.groupId) : gq.data, slots = sq.data;
+  const groups = only ? gq.data.filter((g) => g.id === only.groupId) : client ? gq.data.filter((g) => g.client_id === client.id) : gq.data, slots = sq.data;
   const known = items.filter((m) => m.width && m.height);
   // Another shape is allowed, but loud: the worst graphic, drawn the way this playlist will show it.
   const fitTag = (g, known, off) => {
@@ -635,8 +639,8 @@ async function applyAssign(items, res, variants, { shared = false, label = items
 // a file is made for each playlist size, then it is assigned. A file that fails at any step is
 // not assigned and is listed with "נסה שוב". only: {groupId, slotId} = from a slot, to that
 // playlist alone; otherwise several playlists make a shared assignment. bankOnly: straight to
-// the bank, without asking about playlists.
-async function uploadToPlaylists(files, onStep, only = null, { bankOnly = false } = {}) {
+// the bank, without asking about playlists. client, owner: from a client's bank (assignDialog, storeMedia).
+async function uploadToPlaylists(files, onStep, only = null, { bankOnly = false, client = null, owner = {} } = {}) {
   const probed = [];
   for (const file of Array.from(files || [])) {
     try { onStep('בודק ' + file.name); probed.push({ file, info: await probeFile(file) }); } catch (e) { fail(e, file.name); }
@@ -644,7 +648,7 @@ async function uploadToPlaylists(files, onStep, only = null, { bankOnly = false 
   onStep('');
   if (!probed.length) return 0;
   const previews = bankOnly ? [] : probed.map((p) => { const b = p.file.type.startsWith('image/') ? p.file : p.info.poster; return b ? URL.createObjectURL(b) : ''; });
-  const res = bankOnly ? { targets: [] } : await assignDialog(probed.map((p, i) => ({ name: baseName(p.file.name), width: p.info.width, height: p.info.height, src: previews[i] })), 'העלאה ושיבוץ', { allowEmpty: !only, okText: 'העלאה', only });
+  const res = bankOnly ? { targets: [] } : await assignDialog(probed.map((p, i) => ({ name: baseName(p.file.name), width: p.info.width, height: p.info.height, src: previews[i] })), 'העלאה ושיבוץ', { allowEmpty: !only, okText: 'העלאה', only, client });
   previews.forEach((u) => u && URL.revokeObjectURL(u));
   if (!res) return 0;
   const groups = res.targets.map((t) => t.group);
@@ -652,7 +656,7 @@ async function uploadToPlaylists(files, onStep, only = null, { bankOnly = false 
   const done = [], failed = [];
   // one file, all the way: bank, playlist files, assignment. p.media stays set on a retry.
   const processOne = async (p, step) => {
-    if (!p.media) p.media = await storeMedia(p.file, p.info, step);
+    if (!p.media) p.media = await storeMedia(p.file, p.info, step, owner);
     if (!groups.length) return;
     const variants = await variantsFor([p.media], groups, step, { [p.media.id]: { file: p.file, info: p.info } });
     await applyAssign([p.media], res, variants, { shared: !only, label });
@@ -710,10 +714,13 @@ function failedUploads(failed, processOne, onStep, okCount, bankOnly = false) {
 async function bankPicker(group) {
   const mq = await db.from('media').select('*').order('created_at', { ascending: false });
   if (fail(mq.error, 'טעינת הבנק')) return null;
-  const all = mq.data;
+  // in a client's playlist: the client's own graphics first
+  const own = group.client_id ? mq.data.filter((m) => m.client_id === group.client_id) : mq.data;
+  let all = own;
   const inner = h`<form method="dialog"><h2 style="margin:0">בחירה מהבנק</h2>
     <div class="small muted">כך זה ייראה ב"${esc(group.name)}" (${dims(group.width, group.height)}, ${FIT_SHORT[fitCss(group)]})</div>
     <input type="search" data-q placeholder="חיפוש לפי שם">
+    ${group.client_id ? '<label class="row small"><input type="checkbox" data-wide> להציג גם גרפיקות שלא שייכות ללקוח</label>' : ''}
     <div class="picker" data-list></div>
     <div class="row"><button class="primary" value="ok">הוספה לסלוט</button><button value="cancel" formnovalidate>ביטול</button><span class="small muted" data-n></span></div></form>`;
   return openDialog(inner, (d, done) => {
@@ -728,12 +735,13 @@ async function bankPicker(group) {
       });
     };
     $('[data-q]', d).oninput = draw;
+    if ($('[data-wide]', d)) $('[data-wide]', d).onchange = (e) => { all = e.target.checked ? mq.data : own; draw(); };
     draw();
     $('form', d).onsubmit = (e) => {
       if (e.submitter && e.submitter.value !== 'ok') return;
       e.preventDefault();
       if (!chosen.size) return;
-      done(all.filter((m) => chosen.has(m.id)));
+      done(mq.data.filter((m) => chosen.has(m.id)));
     };
   }, 'wide');
 }
@@ -870,6 +878,8 @@ async function groupPage(id) {
     if (fail(cq.error, 'טעינת קריאייטיבים')) return;
     creatives = cq.data;
   }
+  let client = null;
+  if (group.client_id) ({ data: client } = await db.from('clients').select('id,name').eq('id', group.client_id).maybeSingle());
   // What the server took out of the playlist by itself in the last month (PRD 4.1.2 י).
   let removed = [], goneScreens = [];
   const rq = await db.from('auto_removals').select('*').eq('group_id', id).order('removed_at', { ascending: false }).limit(200);
@@ -902,7 +912,8 @@ async function groupPage(id) {
     if (c.kind === 'video' && c.play_seconds && c.duration && Number(c.play_seconds) < c.duration - 0.2) w.push(['warn', 'הסרטון ייחתך אחרי ' + c.play_seconds + ' שנ\'']);
     if (sizeOf(group) && c.media && !adapted(c)) w.push(['bad', 'הקובץ לא מותאם ל-' + dimsText(group.width, group.height) + '. לחץ "התאמה לרשימה"']);
     if (c.media && lowQ(c)) w.push(['warn', 'איכות ישנה. לחץ "שיפור איכות"']);
-    if (isOver(c, nowAt)) w.push(['', 'הסתיים']);
+    if (c.drop_after_end) w.push(['warn', 'הרשימה הוחלפה. יורד מהרשימה ב-' + whenText(c.end_date, c.end_time, '23:59')]);
+    else if (isOver(c, nowAt)) w.push(['', 'הסתיים']);
     else if (startAt(c) && startAt(c) > nowAt) w.push(['', 'מתחיל ב-' + whenText(c.start_date, c.start_time, '00:00')]);
     if (c.remove_at) w.push(['warn', 'לא מתנגן. יוסר אוטומטית ב-' + ilDate(dayIL(c.remove_at))]);
     if (c.exclusive) w.push(['ok', 'בלעדי בסלוט' + (c.end_date ? ' עד ' + whenText(c.end_date, c.end_time, '23:59') : '')]);
@@ -978,7 +989,7 @@ async function groupPage(id) {
   const onlineN = screens.filter((x) => screenState(x).cls === 'ok').length;
   const tab = sessionStorage.getItem('tab') === 'screens' ? 'screens' : 'content';
   app.innerHTML = h`
-    <div class="crumbs"><a href="#/groups">כל רשימות הניגון</a> ‹ ${esc(group.name)}</div>
+    <div class="crumbs">${client ? h`<a href="#/branches">ניהול סניפים</a> ‹ <a href="${clientUrl(client.id)}">${esc(client.name)}</a>` : '<a href="#/groups">כל רשימות הניגון</a>'} ‹ ${esc(group.name)}</div>
     <div class="hero">
       <div><h1>${esc(group.name)}</h1>
         <div class="chips">
@@ -1123,7 +1134,7 @@ async function groupPage(id) {
   if (group.live) loadCheck().catch((e) => console.warn('vnnox-publish check', e)).then(pollPub);
 
   // ---- events
-  $('#delg').onclick = async () => { if (await deletePlaylist(group)) location.hash = '#/groups'; };
+  $('#delg').onclick = async () => { if (await deletePlaylist(group)) location.hash = client ? clientUrl(client.id) : '#/groups'; };
   $('#editg').onclick = async () => {
     const canAuto = 'auto_remove' in group; // the database has v10
     const f = await formDialog('הגדרות רשימת ניגון', [...playlistFields(group),
@@ -1410,11 +1421,18 @@ async function removeCreative(c, places, placeName, screensHere) {
 }
 
 // ------------------------------------------------------------------ graphics bank
-let bankFilter = { q: '', kind: '', size: '', from: '', to: '', use: '' };
+let bankFilter = { q: '', kind: '', size: '', from: '', to: '', use: '' }, bankOf = '';
 
-async function bankPage() {
+// ctx: a client's bank (clientBank): {client, folder, folders, noFolder, head}. Without it, all of the bank.
+async function bankPage(ctx = null) {
+  const client = ctx && ctx.client, folder = ctx && ctx.folder;
+  const place = ctx ? client.id + (folder ? folder.id : '') : '';
+  if (bankOf !== place) { bankOf = place; bankFilter = { q: '', kind: '', size: '', from: '', to: '', use: '' }; }
+  let mine = db.from('media').select('*').order('created_at', { ascending: false });
+  if (ctx) mine = mine.eq('client_id', client.id);
+  if (folder) mine = mine.eq('folder_id', folder.id); else if (ctx && ctx.noFolder) mine = mine.is('folder_id', null);
   const [mq, cq, sq, gq] = await Promise.all([
-    db.from('media').select('*').order('created_at', { ascending: false }),
+    mine,
     db.from('creatives').select('id,media_id,slot_id'),
     db.from('slots').select('id,group_id,position,label'),
     db.from('groups').select('id,name,width,height,fit').order('name'),
@@ -1435,11 +1453,12 @@ async function bankPage() {
   const F = bankFilter;
   const bstep = (t) => { const el = $('#bprog'); if (el) el.textContent = t; };
 
-  app.innerHTML = h`<div class="hero"><div><h1>בנק גרפיקות</h1>
+  const actions = h`<div class="row hero-actions"><label class="btn ${folder ? '' : 'primary'}">${ICON.upload}${folder ? 'העלאה לתיקייה' : 'העלאה לבנק'}<input type="file" accept="${ACCEPT}" multiple hidden id="bupbank"></label>
+      <label class="btn">${ICON.upload}העלאה ושיבוץ לכמה רשימות<input type="file" accept="${ACCEPT}" multiple hidden id="bup"></label>${ctx ? '<button id="bfrom">מהבנק הכללי</button>' : ''}</div>`;
+  app.innerHTML = h`${ctx ? ctx.head + h`<div class="row" style="margin-bottom:12px">${actions}</div>` : h`<div class="hero"><div><h1>בנק גרפיקות</h1>
       <div class="muted small">כל קובץ שעלה למערכת נמצא כאן פעם אחת, גם אם הוא משובץ בכמה סלוטים. משבצים מכאן בלי להעלות שוב. שיבוץ מכאן ליותר מרשימה אחת הוא שיבוץ משותף.</div></div>
       <span class="spacer"></span>
-      <div class="row hero-actions"><label class="btn primary">${ICON.upload}העלאה לבנק<input type="file" accept="${ACCEPT}" multiple hidden id="bupbank"></label>
-      <label class="btn">${ICON.upload}העלאה ושיבוץ לכמה רשימות<input type="file" accept="${ACCEPT}" multiple hidden id="bup"></label></div></div>
+      ${actions}</div>`}
     <div class="progress small" id="bprog"></div>
     <div class="card toolbar">
       <input type="search" id="fq" placeholder="חיפוש לפי שם, למשל ברוסטר" value="${esc(F.q)}">
@@ -1466,14 +1485,23 @@ async function bankPage() {
     return true;
   });
 
+  const moveMedia = async (row, ids = [...selected]) => {
+    for (let i = 0; i < ids.length; i += 100) if (fail((await db.from('media').update(row).in('id', ids.slice(i, i + 100))).error, 'העברה')) return;
+    toast(ids.length === 1 ? 'הגרפיקה הועברה' : ids.length + ' גרפיקות הועברו'); route();
+  };
   const drawBar = (list) => {
     $('#selbar').innerHTML = h`<span class="small muted">${list.length} מתוך ${media.length} גרפיקות</span>
       ${list.length ? h`<button id="selall" class="link">בחירת כל ${list.length} התוצאות</button>` : ''}
       ${selected.size ? h`<b class="small">נבחרו ${selected.size}</b><button id="selnone" class="link">ביטול בחירה</button>
-        <span class="spacer"></span><button class="primary" id="assign">שבץ לכמה רשימות</button><button class="danger" id="delsel">מחיקה...</button>` : ''}`;
+        <span class="spacer"></span>${ctx ? '<button id="tofolder">העברה לתיקייה</button><button id="tobank">הוצאה מהלקוח</button>' : ''}<button class="primary" id="assign">שבץ לכמה רשימות</button><button class="danger" id="delsel">מחיקה...</button>` : ''}`;
     if ($('#selall')) $('#selall').onclick = () => { list.forEach((m) => selected.add(m.id)); draw(); };
     if ($('#selnone')) $('#selnone').onclick = () => { selected.clear(); draw(); };
-    if ($('#assign')) $('#assign').onclick = () => assignFromBank(media.filter((m) => selected.has(m.id)), bstep);
+    if ($('#assign')) $('#assign').onclick = () => assignFromBank(media.filter((m) => selected.has(m.id)), bstep, null, client);
+    if ($('#tofolder')) $('#tofolder').onclick = async () => {
+      const f = await formDialog('העברה לתיקייה', [{ name: 'f', label: 'תיקייה', type: 'select', value: '', options: [...ctx.folders.map((x) => [x.id, x.name]), ['', 'בלי תיקייה']] }], 'העברה', ctx.folders.length ? '' : 'עוד אין ללקוח תיקיות.');
+      if (f) moveMedia({ folder_id: f.f || null });
+    };
+    if ($('#tobank')) $('#tobank').onclick = async () => { if (await confirmBox(`להוציא ${selected.size} גרפיקות מהבנק של "${client.name}"? הן נשארות בבנק הכללי, ומה שמתנגן ממשיך להתנגן.`)) moveMedia({ client_id: null, folder_id: null }); };
     if ($('#delsel')) $('#delsel').onclick = () => deleteMedia(media.filter((m) => selected.has(m.id)), uses);
   };
 
@@ -1499,7 +1527,7 @@ async function bankPage() {
     $$('[data-m]').forEach((el) => {
       const m = media.find((x) => x.id === el.dataset.m);
       $('[data-sel]', el).onchange = (e) => { e.target.checked ? selected.add(m.id) : selected.delete(m.id); el.classList.toggle('sel', e.target.checked); drawBar(list); };
-      $('[data-a=assign]', el).onclick = () => assignFromBank([m], bstep);
+      $('[data-a=assign]', el).onclick = () => assignFromBank([m], bstep, null, client);
       $('[data-a=del]', el).onclick = () => deleteMedia([m], uses);
       $('[data-a=rename]', el).onclick = async () => {
         const f = await formDialog('שינוי שם בבנק', [{ name: 'name', label: 'שם', value: m.name, required: true }], 'שמירה', 'השם בסלוטים שכבר משובצים לא משתנה.');
@@ -1514,21 +1542,29 @@ async function bankPage() {
   bind('#fq', 'q', 'oninput'); bind('#fkind', 'kind'); bind('#fsize', 'size'); bind('#fuse', 'use'); bind('#ffrom', 'from'); bind('#fto', 'to');
   $('#fclear').onclick = () => { bankFilter = { q: '', kind: '', size: '', from: '', to: '', use: '' }; route(); };
   const upload = (bankOnly) => async (e) => {
-    const n = await uploadToPlaylists(e.target.files, bstep, null, { bankOnly });
+    const n = await uploadToPlaylists(e.target.files, bstep, null, { bankOnly, client, owner: ctx ? { client_id: client.id, folder_id: folder ? folder.id : null } : {} });
     e.target.value = '';
     if (n) route();
   };
   $('#bupbank').onchange = upload(true);
   $('#bup').onchange = upload(false);
+  if ($('#bfrom')) $('#bfrom').onclick = async () => {
+    const q = await db.from('media').select('*').is('client_id', null).order('created_at', { ascending: false });
+    if (fail(q.error, 'טעינת הבנק')) return;
+    if (!q.data.length) { toast('אין בבנק הכללי גרפיקות בלי לקוח'); return; }
+    const ids = await tickDialog('גרפיקות מהבנק הכללי', 'גרפיקות שעוד לא שייכות לאף לקוח. הן ייכנסו ' + (folder ? 'לתיקייה "' + esc(folder.name) + '"' : 'לבנק של "' + esc(client.name) + '"') + '.',
+      q.data.map((m) => ({ id: m.id, text: m.name, html: h`<span class="tickpic"><img loading="lazy" src="${esc(thumbOf(m))}" alt=""><span><b>${esc(m.name)}</b><br><span class="meta">${dims(m.width, m.height)}</span></span></span>` })), 'הוספה');
+    if (ids) moveMedia({ client_id: client.id, folder_id: folder ? folder.id : null }, ids);
+  };
   draw();
 }
 
 // Assign bank graphics: a file is made for each playlist size (when it is not there yet), then
 // the creatives. only: {groupId, slotId} = from a slot, to that playlist alone; otherwise 2 or
 // more playlists make a shared assignment. A graphic whose file can't be made is not assigned.
-async function assignFromBank(items, onStep, only = null) {
+async function assignFromBank(items, onStep, only = null, client = null) {
   if (!items.length) return;
-  const res = await assignDialog(items, only ? 'הוספה מהבנק' : 'שיבוץ לכמה רשימות', { only });
+  const res = await assignDialog(items, only ? 'הוספה מהבנק' : 'שיבוץ לכמה רשימות', { only, client });
   if (!res) return;
   const groups = res.targets.map((t) => t.group);
   let n = 0;
@@ -1614,6 +1650,447 @@ async function deleteMedia(items, uses) {
     toast(`נמחקו ${chosen.length} גרפיקות`);
     playlistChanged(touched);
   } catch (e) { fail(e, 'מחיקה'); }
+  route();
+}
+
+// ------------------------------------------------------------------ clients ("ניהול סניפים", PRD 4.1.5)
+// A client has screens, playlists and a bank of its own with folders. Playlists open in the usual
+// playlist page. Folders add two things: a smart upload, and taking a folder off all the screens.
+const clientUrl = (id, tab = 'playlists') => '#/branches/' + id + '/' + tab;
+const uniqueName = (error, what) => (error && error.code === '23505' ? new Error('כבר יש ' + what + ' בשם הזה') : error);
+const nScreens = (n) => (n === 1 ? 'מסך אחד' : n + ' מסכים');
+const nGraphics = (n) => (n === 1 ? 'גרפיקה אחת' : n + ' גרפיקות');
+const nLists = (n) => (n === 1 ? 'רשימת ניגון אחת' : n + ' רשימות ניגון');
+const inLists = (n) => (n === 1 ? 'ברשימת ניגון אחת' : 'ב-' + n + ' רשימות ניגון');
+
+async function clientsPage() {
+  const [cl, g, s, m] = await Promise.all([
+    db.from('clients').select('*').order('name'),
+    db.from('groups').select('id,client_id'),
+    db.from('screens').select('*'),
+    allRows((a, b) => db.from('media').select('id,client_id').not('client_id', 'is', null).order('id').range(a, b)).then((data) => ({ data }), (error) => ({ error })),
+  ]);
+  if (fail(cl.error || g.error || s.error || m.error, 'טעינה')) return;
+  const of = (rows, id) => rows.filter((x) => x.client_id === id);
+  const free = g.data.filter((x) => !x.client_id).length;
+  app.innerHTML = h`<div class="hero"><div><h1>ניהול סניפים</h1>
+      <div class="muted small">לכל לקוח יש כאן המסכים, רשימות הניגון ובנק הגרפיקות שלו. לחיצה על לקוח פותחת אותם.</div></div>
+      <span class="spacer"></span><button class="primary" id="addc">${ICON.plus}לקוח חדש</button></div>
+    ${cl.data.length > 6 ? '<div class="card toolbar"><input type="search" id="cq" placeholder="חיפוש לקוח" aria-label="חיפוש לקוח" autocomplete="off"></div>' : ''}
+    <div class="clients">${cl.data.map((c) => {
+      const scr = of(s.data, c.id), on = scr.filter((x) => screenState(x).cls === 'ok').length;
+      return h`<div class="card clientrow" data-c="${c.id}" data-name="${esc(c.name.toLowerCase())}">
+        <a class="gname" href="${clientUrl(c.id)}">${esc(c.name)}</a>
+        <span class="chips"><a class="chip link" href="${clientUrl(c.id, 'screens')}"><span class="dot ${scr.length ? (on === scr.length ? 'ok' : 'warn') : ''}"></span>${on}/${scr.length} מסכים מחוברים</a>
+          <a class="chip link" href="${clientUrl(c.id)}">${of(g.data, c.id).length} רשימות ניגון</a><a class="chip link" href="${clientUrl(c.id, 'bank')}">${of(m.data, c.id).length} גרפיקות</a></span>
+        <span class="spacer"></span><button data-a="rename">שם</button><button class="icon danger" data-a="del" title="מחיקת הלקוח" aria-label="מחיקת הלקוח ${esc(c.name)}">${ICON.trash}</button></div>`;
+    }).join('') || '<div class="empty"><b>עוד אין לקוחות</b><br>מוסיפים לקוח, ואז משייכים לו רשימות ניגון, מסכים וגרפיקות.</div>'}</div>
+    ${cl.data.length && free ? h`<p class="small muted">${nLists(free)} במערכת בלי לקוח. השיוך נעשה בתוך הלקוח, ב"רשימות ניגון".</p>` : ''}`;
+  if ($('#cq')) $('#cq').oninput = (e) => { const q = e.target.value.trim().toLowerCase(); $$('[data-c]').forEach((el) => { el.hidden = !el.dataset.name.includes(q); }); };
+  $('#addc').onclick = async () => {
+    const f = await formDialog('לקוח חדש', [{ name: 'name', label: 'שם הלקוח', required: true }], 'יצירה');
+    if (!f || !f.name.trim()) return;
+    const { data, error } = await db.from('clients').insert({ name: f.name.trim() }).select().single();
+    if (!fail(uniqueName(error, 'לקוח'), 'יצירת לקוח')) location.hash = clientUrl(data.id);
+  };
+  $$('[data-c]').forEach((el) => {
+    const c = cl.data.find((x) => x.id === el.dataset.c);
+    el.onclick = (e) => { if (!e.target.closest('a, button')) location.hash = clientUrl(c.id); };
+    $('[data-a=rename]', el).onclick = async () => {
+      const f = await formDialog('שינוי שם לקוח', [{ name: 'name', label: 'שם הלקוח', value: c.name, required: true }]);
+      if (!f || !f.name.trim()) return;
+      const { error } = await db.from('clients').update({ name: f.name.trim() }).eq('id', c.id);
+      if (!fail(uniqueName(error, 'לקוח'), 'שמירה')) route();
+    };
+    $('[data-a=del]', el).onclick = async () => {
+      if (!(await confirmBox(`למחוק את הלקוח "${c.name}"?\nהמסכים, רשימות הניגון והגרפיקות שלו נשארים במערכת בלי לקוח, והמסכים ממשיכים לנגן כרגיל. התיקיות שלו נמחקות.`))) return;
+      const { error } = await db.from('clients').delete().eq('id', c.id);
+      if (!fail(error, 'מחיקה')) { toast('הלקוח נמחק'); route(); }
+    };
+  });
+}
+
+// The top of a client's three pages.
+const clientHead = (client, tab) => h`<div class="crumbs"><a href="#/branches">כל הלקוחות</a> ‹ ${esc(client.name)}</div>
+  <h1>${esc(client.name)}</h1>
+  <nav class="tabs linktabs" aria-label="${esc(client.name)}">${[['screens', 'מסכים'], ['playlists', 'רשימות ניגון'], ['bank', 'בנק גרפיקות']]
+    .map(([k, t]) => h`<a href="${clientUrl(client.id, k)}" class="${k === tab ? 'on' : ''}" ${k === tab ? 'aria-current="page"' : ''}>${t}</a>`).join('')}</nav>`;
+
+async function clientPage(id, tab, params) {
+  const { data: client, error } = await db.from('clients').select('*').eq('id', id).maybeSingle();
+  if (fail(error, 'טעינה')) return;
+  if (!client) { app.innerHTML = '<div class="empty"><b>הלקוח לא נמצא</b><br><a class="btn" href="#/branches">לכל הלקוחות</a></div>'; return; }
+  if (tab === 'screens') await clientScreens(client);
+  else if (tab === 'bank') await clientBank(client, params);
+  else await clientPlaylists(client);
+}
+
+// A list to tick from, with a search box. rows: [{id, text (searched), html}]. Resolves to the
+// ticked ids, or null.
+function tickDialog(title, intro, rows, okText) {
+  return openDialog(h`<h2 style="margin:0">${esc(title)}</h2><p class="small muted">${intro}</p>
+    <input type="search" data-q placeholder="חיפוש" aria-label="חיפוש" autocomplete="off" style="width:100%;margin-bottom:8px">
+    <div class="picklist">${rows.map((r) => h`<label class="pick-row" data-t="${esc(r.text.toLowerCase())}"><input type="checkbox" value="${esc(r.id)}"><span>${r.html}</span></label>`).join('')}</div>
+    <div class="row" style="margin-top:14px"><button class="primary" data-a="ok" disabled>${esc(okText)}</button><button data-a="cancel">ביטול</button></div>`, (d, done) => {
+    const ticked = () => $$('.picklist input:checked', d).map((x) => x.value), ok = $('[data-a=ok]', d);
+    $('[data-q]', d).oninput = (e) => { const q = e.target.value.trim().toLowerCase(); $$('[data-t]', d).forEach((el) => { el.hidden = !el.dataset.t.includes(q); }); };
+    $('.picklist', d).onchange = () => { const n = ticked().length; ok.disabled = !n; ok.textContent = okText + (n ? ' (' + n + ')' : ''); };
+    ok.onclick = () => done(ticked());
+    $('[data-a=cancel]', d).onclick = () => done(null);
+  }, 'wide');
+}
+
+// ---- a client's screens
+async function clientScreens(client) {
+  await refreshVnnox();
+  const [s, g] = await Promise.all([db.from('screens').select('*').order('name'), db.from('groups').select('*').order('name')]);
+  if (fail(s.error || g.error, 'טעינה')) return;
+  const groups = Object.fromEntries(g.data.map((x) => [x.id, x])), lists = g.data.filter((x) => x.client_id === client.id);
+  const mine = s.data.filter((x) => x.client_id === client.id);
+  const okN = mine.filter((x) => screenState(x).cls === 'ok').length;
+  app.innerHTML = h`${clientHead(client, 'screens')}
+    <div class="row" style="margin-bottom:12px"><span class="chip"><span class="dot ${mine.length ? (okN === mine.length ? 'ok' : 'warn') : ''}"></span>${okN}/${mine.length} מחוברים</span>
+      <span class="spacer"></span><button class="primary" id="adds">${ICON.plus}שיוך מסכים ללקוח</button></div>
+    ${mine.length ? h`<div class="tablewrap"><table class="status players"><thead><tr><th>מסך</th><th>סניף</th><th>גודל</th><th>רשימת ניגון</th><th>מצב</th><th></th></tr></thead><tbody>
+      ${mine.map((x) => { const st = screenState(x), grp = groups[x.group_id]; return h`<tr data-s="${x.id}">
+        <td data-l="מסך"><b>${esc(x.name)}</b>${x.vnnox_name && x.vnnox_name !== x.name ? h`<div class="meta">${esc(x.vnnox_name)}</div>` : ''}</td>
+        <td data-l="סניף" class="small">${esc((grp && [grp.branch, grp.region].filter(Boolean).join(' · ')) || '')}</td>
+        <td data-l="גודל" class="small">${x.width ? dims(x.width, x.height) : ''}</td>
+        <td data-l="רשימת ניגון">${grp ? h`<a href="#/group/${grp.id}">${esc(grp.name)}</a>` : '<span class="muted small">לא משויך</span>'}</td>
+        <td data-l="מצב" class="small"><span class="dot ${st.cls}"></span>${esc(st.text)}${st.off ? h`<div class="meta">${fmtAgo(st.off)}</div>` : ''}</td>
+        <td><div class="row"><button data-a="move">${grp ? 'העברה לרשימה' : 'שיוך לרשימה'}</button>${grp && grp.client_id ? '' : '<button data-a="out">הסרה מהלקוח</button>'}</div></td></tr>`; }).join('')}</tbody></table></div>`
+      : '<div class="empty"><b>עוד אין מסכים ללקוח הזה</b><br>משייכים מסכים בכפתור למעלה. מסכים של רשימת ניגון ששייכת ללקוח מופיעים כאן לבד.</div>'}`;
+
+  $('#adds').onclick = async () => {
+    const { players } = await vnnoxPlayers();
+    const known = new Set(s.data.filter((x) => x.vnnox_sn).map((x) => x.vnnox_sn.trim().toLowerCase()));
+    // a screen in another client's playlist belongs there, so it is not offered
+    const rows = [
+      ...s.data.filter((x) => x.client_id !== client.id && !(groups[x.group_id] && groups[x.group_id].client_id)).map((x) => ({ id: 's:' + x.id, text: [x.name, x.vnnox_name, x.vnnox_sn].join(' '),
+        html: h`<b>${esc(x.name)}</b> <span class="meta">${groups[x.group_id] ? 'ברשימה "' + esc(groups[x.group_id].name) + '"' : 'לא משויך לרשימה'}${x.client_id ? ' · עובר מלקוח אחר' : ''}</span>` })),
+      ...players.filter((p) => !known.has(p.sn.toLowerCase())).map((p) => ({ id: 'p:' + p.sn, text: [p.name, p.product, p.sn].join(' '),
+        html: h`<span class="dot ${p.online ? 'ok' : 'bad'}"></span><b>${esc(p.name)}</b> <span class="meta">${esc(p.product)} · <bdi dir="ltr">${esc(p.sn)}</bdi> · נגן Vnnox שעוד לא במערכת</span>` })),
+    ];
+    if (!rows.length) { toast('אין מסכים פנויים. מסך שנמצא ברשימה של לקוח אחר מעבירים מהרשימה שלו', 5000); return; }
+    const ids = await tickDialog('שיוך מסכים ל"' + client.name + '"', 'השיוך ללקוח לא משנה את מה שמתנגן במסך.', rows, 'שיוך');
+    if (!ids) return;
+    const old = ids.filter((x) => x.startsWith('s:')).map((x) => x.slice(2)), sns = new Set(ids.filter((x) => x.startsWith('p:')).map((x) => x.slice(2)));
+    if (old.length && fail((await db.from('screens').update({ client_id: client.id }).in('id', old)).error, 'שיוך')) return;
+    if (sns.size) {
+      const { error } = await db.from('screens').insert(players.filter((p) => sns.has(p.sn)).map((p) => ({ client_id: client.id, name: p.name || p.sn, vnnox_sn: p.sn, vnnox_name: p.name || null })));
+      if (fail(error, 'הוספת מסכים')) return;
+      vnnoxAt = 0;
+    }
+    toast('שויכו ' + nScreens(ids.length)); route();
+  };
+  $$('[data-s]').forEach((tr) => {
+    const x = mine.find((y) => y.id === tr.dataset.s);
+    $('[data-a=move]', tr).onclick = async () => {
+      const to = lists.filter((y) => y.id !== x.group_id);
+      if (!to.length) { toast('אין ללקוח רשימת ניגון אחרת. יוצרים אותה ב"רשימות ניגון"', 5000); return; }
+      const f = await formDialog('רשימת ניגון ל"' + x.name + '"', [{ name: 'g', label: 'רשימת ניגון', type: 'select', value: '', options: to.map((y) => [y.id, y.name + (y.width ? ' · ' + dimsText(y.width, y.height) : '')]) }], 'שיוך', 'המסך יקבל את הגודל של הרשימה.');
+      const grp = f && groups[f.g];
+      if (!grp || (x.vnnox_sn && !(await joinLive(grp, 1)))) return;
+      const { error } = await db.from('screens').update({ group_id: grp.id, width: null, height: null }).eq('id', x.id);
+      if (!fail(error, 'שיוך')) { playlistChanged([grp.id]); route(); }
+    };
+    // a screen in one of the client's playlists belongs to the client through it: no button
+    const out = $('[data-a=out]', tr);
+    if (out) out.onclick = async () => {
+      const { error } = await db.from('screens').update({ client_id: null }).eq('id', x.id);
+      if (!fail(error, 'שמירה')) route();
+    };
+  });
+}
+
+// ---- a client's playlists, sorted under branch, size or region
+const NO_VALUE = 'לא הוגדר';
+const GROUP_BY = { branch: ['סניף', (g) => g.branch || NO_VALUE], size: ['רזולוציה', (g) => (sizeOf(g) ? dimsText(g.width, g.height) : NO_VALUE)], region: ['אזור', (g) => g.region || NO_VALUE] };
+const branchFields = (g = {}) => [
+  { name: 'branch', label: 'סניף (לא חובה)', value: g.branch || '' },
+  { name: 'region', label: 'אזור בארץ (לא חובה)', value: g.region || '', placeholder: 'למשל צפון, מרכז, דרום' },
+];
+const branchRow = (f) => ({ branch: f.branch.trim() || null, region: f.region.trim() || null });
+async function clientPlaylists(client) {
+  const [g, s, c] = await Promise.all([db.from('groups').select('*').order('name'), db.from('screens').select('*'), clientContent(client.id)]);
+  if (fail(g.error || s.error || c.error, 'טעינה')) return;
+  const lists = g.data.filter((x) => x.client_id === client.id), nowAt = minIL();
+  let by = sessionStorage.getItem('branch_by');
+  if (!GROUP_BY[by]) by = 'branch';
+  app.innerHTML = h`${clientHead(client, 'playlists')}
+    <div class="row" style="margin-bottom:16px"><input type="search" id="lq" placeholder="חיפוש לפי שם, סניף או אזור" aria-label="חיפוש רשימת ניגון" autocomplete="off">
+      <label class="row small">סידור לפי <select id="lby">${Object.entries(GROUP_BY).map(([k, [t]]) => h`<option value="${k}" ${k === by ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      <span class="spacer"></span><button id="addold">שיוך רשימות קיימות</button><button class="primary" id="addl">${ICON.plus}רשימת ניגון חדשה</button></div>
+    <div id="lists"></div>`;
+  const card = (grp) => {
+    const scr = s.data.filter((x) => x.group_id === grp.id), on = scr.filter((x) => screenState(x).cls === 'ok').length;
+    const n = c.data.filter((x) => x.slots.group_id === grp.id && x.enabled && x.slots.enabled && !isOver(x, nowAt)).length;
+    return h`<div class="card groupcard" data-href="#/group/${grp.id}">
+      <div class="row nowrap"><a class="gname" href="#/group/${grp.id}">${esc(grp.name)}</a><span class="spacer"></span>${sizeChip(grp)}</div>
+      <div class="shape">${frame(grp, '', 220, 70)}</div>
+      <div class="chips"><span class="chip"><span class="dot ${scr.length ? (on === scr.length ? 'ok' : 'warn') : ''}"></span>${on}/${scr.length} מחוברים</span><span class="chip">${n} תכנים</span>
+        ${grp.live ? '<span class="chip">פעילה במסכים</span>' : ''}${[grp.branch, grp.region].filter(Boolean).map((t) => h`<span class="chip">${esc(t)}</span>`).join('')}</div>
+      <div class="row cardfoot"><button data-edit="${grp.id}">סניף ואזור</button><button class="link small" data-out="${grp.id}">הסרה מהלקוח</button></div></div>`;
+  };
+  const draw = () => {
+    const q = $('#lq').value.trim().toLowerCase(), key = GROUP_BY[by][1], parts = new Map();
+    for (const x of lists) if ([x.name, x.branch, x.region].some((t) => t && t.toLowerCase().includes(q))) parts.set(key(x), [...(parts.get(key(x)) || []), x]);
+    const names = [...parts.keys()].sort((a, b) => (a === NO_VALUE) - (b === NO_VALUE) || a.localeCompare(b, 'he', { numeric: true }));
+    const plain = names.length === 1 && names[0] === NO_VALUE; // nothing to sort by yet
+    $('#lists').innerHTML = names.map((n) => h`${plain ? '' : h`<h2 class="parthead">${esc(n)} <span class="muted small">${parts.get(n).length}</span></h2>`}<div class="grid">${parts.get(n).map(card).join('')}</div>`).join('')
+      || (lists.length ? '<div class="empty">אין רשימת ניגון שמתאימה לחיפוש.</div>' : '<div class="empty"><b>עוד אין רשימות ניגון ללקוח הזה</b><br>יוצרים רשימה חדשה, או משייכים רשימות שכבר קיימות במערכת.</div>');
+    $$('#lists [data-href]').forEach((el) => { el.onclick = (e) => { if (!e.target.closest('a, button')) location.hash = el.dataset.href; }; });
+    $$('#lists [data-edit]').forEach((b) => { b.onclick = async () => {
+      const x = lists.find((y) => y.id === b.dataset.edit);
+      const f = await formDialog('סניף ואזור: ' + x.name, branchFields(x));
+      if (f && !fail((await db.from('groups').update(branchRow(f)).eq('id', x.id)).error, 'שמירה')) route();
+    }; });
+    $$('#lists [data-out]').forEach((b) => { b.onclick = async () => {
+      const x = lists.find((y) => y.id === b.dataset.out);
+      if (!(await confirmBox(`להוציא את "${x.name}" מהלקוח "${client.name}"? הרשימה ממשיכה להתנגן כרגיל, והמסכים והגרפיקות שלה נשארים אצל הלקוח.`))) return;
+      if (!fail((await db.from('groups').update({ client_id: null }).eq('id', x.id)).error, 'שמירה')) route();
+    }; });
+  };
+  $('#lq').oninput = draw;
+  $('#lby').onchange = (e) => { by = e.target.value; sessionStorage.setItem('branch_by', by); draw(); };
+  $('#addl').onclick = async () => {
+    const f = await formDialog('רשימת ניגון חדשה ל"' + client.name + '"', [...playlistFields(), ...branchFields()], 'יצירה', 'כל המסכים ברשימה באותו גודל. לפי הגודל הזה ההעלאה החכמה מתאימה לה גרפיקות.');
+    if (!f) return;
+    const { data, error } = await db.from('groups').insert({ ...playlistRow(f), ...branchRow(f), client_id: client.id }).select().single();
+    if (!fail(error, 'יצירת רשימת ניגון')) location.hash = '#/group/' + data.id;
+  };
+  $('#addold').onclick = async () => {
+    const free = g.data.filter((x) => !x.client_id);
+    if (!free.length) { toast('כל רשימות הניגון כבר שייכות ללקוחות'); return; }
+    const ids = await tickDialog('שיוך רשימות ל"' + client.name + '"', 'המסכים של הרשימות, והגרפיקות שלהן שעוד אין להן לקוח, ישויכו ללקוח יחד איתן. מה שמתנגן לא משתנה.',
+      free.map((x) => ({ id: x.id, text: x.name, html: h`<b>${esc(x.name)}</b> ${sizeChip(x)}` })), 'שיוך');
+    if (ids && !fail((await db.from('groups').update({ client_id: client.id }).in('id', ids)).error, 'שיוך')) { toast('שויכו ' + nLists(ids.length)); route(); }
+  };
+  draw();
+}
+// Every creative in the client's playlists, with its slot.
+const clientContent = (clientId) => allRows((a, b) => db.from('creatives').select('id,media_id,name,enabled,start_date,start_time,end_date,end_time,drop_after_end,slots!inner(group_id,enabled,groups!inner(client_id))')
+  .eq('slots.groups.client_id', clientId).order('id').range(a, b)).then((data) => ({ data }), (error) => ({ error }));
+
+// ---- a client's bank: the usual bank page with folders above it
+async function clientBank(client, params) {
+  const [fq, mq] = await Promise.all([db.from('media_folders').select('*').eq('client_id', client.id).order('name'),
+    allRows((a, b) => db.from('media').select('id,folder_id').eq('client_id', client.id).order('id').range(a, b)).then((data) => ({ data }), (error) => ({ error }))]);
+  if (fail(fq.error || mq.error, 'טעינת הבנק')) return;
+  const folders = fq.data, want = params.get('f'), folder = folders.find((x) => x.id === want) || null;
+  const cur = folder ? folder.id : want === 'none' ? 'none' : '';
+  const count = (id) => mq.data.filter((m) => (m.folder_id || 'none') === id).length;
+  const url = (f) => clientUrl(client.id, 'bank') + (f ? '?f=' + f : '');
+  const tile = (f, name, n) => h`<a class="folder ${f === cur ? 'on' : ''}" href="${url(f)}" ${f === cur ? 'aria-current="true"' : ''}>${ICON.folder}<span class="name">${esc(name)}</span><span class="meta">${n}</span></a>`;
+  const head = h`${clientHead(client, 'bank')}
+    <div class="folders">${tile('', 'כל הגרפיקות', mq.data.length)}${folders.map((f) => tile(f.id, f.name, count(f.id))).join('')}
+      ${folders.length && count('none') ? tile('none', 'בלי תיקייה', count('none')) : ''}<button id="newf">${ICON.plus}תיקייה חדשה</button></div>
+    ${folder ? h`<div class="card row folderbar"><h2>${esc(folder.name)}</h2><span class="spacer"></span>
+      <button class="primary" id="smart">${ICON.send}העלאה חכמה</button><button class="danger" id="foff">הסרה מכל המסכים</button>
+      <button id="fname">שם</button><button class="icon danger" id="fdel" title="מחיקת התיקייה" aria-label="מחיקת התיקייה">${ICON.trash}</button></div>` : ''}`;
+  await bankPage({ client, folder, folders, noFolder: cur === 'none', head });
+  const folderForm = async (f) => {
+    const r = await formDialog(f ? 'שינוי שם תיקייה' : 'תיקייה חדשה', [{ name: 'name', label: 'שם התיקייה', value: f ? f.name : '', required: true, placeholder: 'למשל קמפיין חורף' }], f ? 'שמירה' : 'יצירה');
+    if (!r || !r.name.trim()) return;
+    const q = f ? db.from('media_folders').update({ name: r.name.trim() }).eq('id', f.id) : db.from('media_folders').insert({ client_id: client.id, name: r.name.trim() });
+    const { data, error } = await q.select().single();
+    if (fail(uniqueName(error, 'תיקייה'), 'שמירה')) return;
+    if (f) route(); else location.hash = url(data.id);
+  };
+  if (!$('#newf')) return; // the bank did not load
+  $('#newf').onclick = () => folderForm(null);
+  if (!folder) return;
+  $('#fname').onclick = () => folderForm(folder);
+  $('#fdel').onclick = async () => {
+    if (!(await confirmBox(`למחוק את התיקייה "${folder.name}"? הגרפיקות שבה נשארות בבנק בלי תיקייה, ומה שמתנגן ממשיך להתנגן.`))) return;
+    if (!fail((await db.from('media_folders').delete().eq('id', folder.id)).error, 'מחיקה')) location.hash = url('');
+  };
+  $('#smart').onclick = () => smartUpload(client, folder);
+  $('#foff').onclick = () => removeFolder(folder);
+}
+
+// ---- lists of playlists to approve, shared by the smart upload and the removal
+// A row for each playlist, all ticked. The search box hides rows; "סימון הכל" works on what is shown.
+const listRow = (g, screens, body, on = true) => h`<div class="pl-row srow" data-g="${g.id}" data-t="${esc([g.name, g.branch, g.region, g.width + 'x' + g.height].filter(Boolean).join(' ').toLowerCase())}">
+  <label class="row nowrap"><input type="checkbox" data-pick ${on ? 'checked' : ''}><b class="name">${esc(g.name)}</b>${sizeChip(g)}</label>
+  <span class="meta">${[g.branch, g.region].filter(Boolean).map(esc).concat(screens.length ? nScreens(screens.length) : 'אין מסכים', g.live ? [] : 'הרשימה לא הופעלה במסכים').join(' · ')}</span>
+  <div class="sbody">${body}</div></div>`;
+const listTools = (n) => (n > 1 ? h`<div class="row small"><label class="row"><input type="checkbox" data-all> סימון הכל</label>
+  ${n > 6 ? '<input type="search" data-q placeholder="חיפוש לפי שם, סניף, אזור או גודל" aria-label="חיפוש" autocomplete="off" style="flex:1">' : ''}</div>` : '');
+function wireList(d, changed) {
+  const rows = $$('.srow', d), all = $('[data-all]', d), q = $('[data-q]', d);
+  const pick = (r) => $('[data-pick]', r);
+  const sync = () => {
+    const shown = rows.filter((r) => !r.hidden && !pick(r).disabled);
+    if (all) { all.checked = shown.length > 0 && shown.every((r) => pick(r).checked); all.indeterminate = !all.checked && shown.some((r) => pick(r).checked); }
+    changed(rows.filter((r) => pick(r).checked));
+  };
+  rows.forEach((r) => { pick(r).addEventListener('change', sync); });
+  if (all) all.onchange = () => { const v = all.checked; rows.forEach((r) => { if (!r.hidden && !pick(r).disabled) pick(r).checked = v; }); sync(); };
+  if (q) q.oninput = () => { const t = q.value.trim().toLowerCase().replace(/[×*]/g, 'x'); rows.forEach((r) => { r.hidden = !r.dataset.t.includes(t); }); sync(); };
+  return sync;
+}
+
+// Smart upload (PRD 4.1.5): scans the sizes of the folder's graphics, offers the client's playlists
+// they suit (all ticked), and publishes to the ones that stay ticked: next to what is there, or
+// instead of it. The files for every playlist are made first; the server then publishes them all
+// together (smart_publish), so a file that fails publishes nothing.
+async function smartUpload(client, folder) {
+  const [mq, gq, sq, cq] = await Promise.all([
+    allRows((a, b) => db.from('media').select('*').eq('folder_id', folder.id).order('created_at').order('id').range(a, b)).then((data) => ({ data }), (error) => ({ error })),
+    db.from('groups').select('*').eq('client_id', client.id).order('name'),
+    db.from('screens').select('*').not('group_id', 'is', null), clientContent(client.id)]);
+  if (fail(mq.error || gq.error || sq.error || cq.error, 'טעינה')) return;
+  if (!mq.data.length) { toast('התיקייה ריקה. קודם מעלים אליה גרפיקות'); return; }
+  const { rows, lonely, rest } = scanFolder(mq.data, gq.data), nowAt = minIL();
+  const byId = Object.fromEntries(gq.data.map((g) => [g.id, g]));
+  const screensOf = (id) => sq.data.filter((x) => x.group_id === id);
+  const content = (id) => cq.data.filter((c) => c.slots.group_id === id);
+  const has = new Set(cq.data.filter((c) => !c.drop_after_end && !isOver(c, nowAt)).map((c) => c.slots.group_id + '|' + c.media_id));
+  const note = (list, text) => (list.length ? h`<details class="small"><summary>${text}</summary><div class="meta">${list.join('<br>')}</div></details>` : '');
+  const chip = (g, f) => h`<label class="schip"><input type="checkbox" data-m="${f.m.id}">${frame(g, thumbOf(f.m), 72, 44)}<span><span class="name">${esc(f.m.name)}</span>
+    <span class="meta">${f.exact ? 'גודל מדויק' : dims(f.m.width, f.m.height) + ', יותאם'}${has.has(g.id + '|' + f.m.id) ? ' · <span class="warn">כבר ברשימה</span>' : ''}</span></span></label>`;
+  const n = await openDialog(h`<form method="dialog"><h2 style="margin:0">העלאה חכמה: ${esc(folder.name)}</h2>
+    <div class="small muted">${nGraphics(mq.data.length)} בתיקייה. ${rows.length ? 'לפי הגודל הן מתאימות ל' + (rows.length === 1 ? 'רשימת ניגון אחת' : '-' + rows.length + ' רשימות ניגון') + ':' : 'אף רשימת ניגון של הלקוח לא מתאימה לגדלים שלהן.'}</div>
+    ${rows.length ? h`${listTools(rows.length)}<div class="pl-list">${rows.map((r) => listRow(r.group, screensOf(r.group.id), r.fits.map((f) => chip(r.group, f)).join(''))).join('')}</div>` : ''}
+    ${note(lonely.map((m) => esc(m.name) + ' · ' + dims(m.width, m.height)), lonely.length === 1 ? 'לגרפיקה אחת אין רשימה מתאימה' : 'ל-' + lonely.length + ' גרפיקות אין רשימה מתאימה')}
+    ${note(rest.map((g) => esc(g.name) + ' · ' + (sizeOf(g) ? dims(g.width, g.height) : 'אין גודל מסך')), rest.length === 1 ? 'לרשימת ניגון אחת אין גרפיקה מתאימה' : 'ל-' + rest.length + ' רשימות ניגון אין גרפיקה מתאימה')}
+    ${rows.length ? h`<div class="fields two">
+      <label>תאריך עלייה (לא חובה)<input type="date" name="start_date"></label><label>תאריך ירידה (לא חובה)<input type="date" name="end_date"></label>
+      <label>משעה<input type="time" name="start_time" value="00:00" disabled></label><label>עד שעה<input type="time" name="end_time" value="23:59" disabled></label></div>
+    <fieldset class="modes"><legend class="label">מה עושים עם התוכן שכבר ברשימות</legend>
+      <label><input type="radio" name="mode" value="join" checked><span><b>מצטרף לרשימת הניגון</b><span class="meta">התוכן הקיים נשאר, והחדש מתנגן אחריו בכל סבב.</span></span></label>
+      <label><input type="radio" name="mode" value="replace"><span><b>מחליף את רשימת הניגון</b><span class="meta">התוכן הקיים נמחק מהרשימות ונשאר רק בבנק.</span></span></label></fieldset>
+    <div class="small" data-sum></div>` : ''}
+    <div class="small bad" data-err role="alert"></div><div class="small progress" data-step role="status"></div>
+    <div class="row"><button class="primary" value="ok" ${rows.length ? '' : 'hidden'}>פרסום</button><button type="button" data-a="cancel">${rows.length ? 'ביטול' : 'סגירה'}</button></div></form>`, (d, done) => {
+    const form = $('form', d), ok = $('[value=ok]', d), cancel = $('[data-a=cancel]', d), err = (t) => { $('[data-err]', d).textContent = t; };
+    let busy = false, stop = false;
+    // closing in the middle of the preparation stops it before anything is published
+    cancel.onclick = () => { stop = true; done(0); };
+    d.addEventListener('cancel', () => { stop = true; });
+    if (!rows.length) return;
+    const rowEls = $$('.srow', d), chips = (el) => $$('[data-m]', el), touched = new Set();
+    const replace = () => form.elements.mode.value === 'replace';
+    const startsLater = () => { const v = form.elements; return !!v.start_date.value && v.start_date.value + ' ' + (v.start_time.value || '00:00') > minIL(); };
+    let picked = [];
+    const summary = () => {
+      err('');
+      const files = picked.reduce((x, el) => x + chips(el).filter((c) => c.checked).length, 0);
+      const live = picked.filter((el) => byId[el.dataset.g].live), scr = live.reduce((x, el) => x + screensOf(el.dataset.g).length, 0);
+      const old = replace() ? picked.reduce((x, el) => x + content(el.dataset.g).length, 0) : 0;
+      ok.disabled = busy || !files;
+      ok.textContent = files ? 'פרסום ' + inLists(picked.length) : 'פרסום';
+      const lines = files ? [`${files} שיבוצים ${inLists(picked.length)}.` + (scr ? ` ${nScreens(scr)} ${scr === 1 ? 'יתעדכן' : 'יתעדכנו'} לבד ${startsLater() ? 'כשיגיע תאריך העלייה' : 'תוך 2-3 דקות'}.` : ' הרשימות האלה לא פעילות במסכים, ולכן אף מסך לא יתעדכן עד שתופעלנה.')] : ['לא נבחר מה לפרסם.'];
+      if (old) lines.push(h`<b class="bad">${old === 1 ? 'תוכן אחד יימחק' : old + ' תכנים יימחקו'} מהרשימות, בלי אפשרות לשחזר</b>${startsLater() ? '. הם ממשיכים להתנגן עד תאריך העלייה.' : '.'}`);
+      if (files && replace() && form.elements.end_date.value) lines.push('אחרי תאריך הירידה לא יישאר ברשימות תוכן, והמסכים יהיו שחורים עד שיעלה תוכן אחר.');
+      $('[data-sum]', d).innerHTML = lines.join('<br>');
+    };
+    const sync = wireList(d, (els) => { picked = els; rowEls.forEach((el) => chips(el).forEach((c) => { c.closest('.schip').classList.toggle('off', !$('[data-pick]', el).checked); })); summary(); });
+    // What is ticked at first: the best size. A graphic that is already in the playlist is not
+    // added to it again; when the playlist is replaced it is wanted. A tick made by hand stays.
+    const defaults = () => {
+      rowEls.forEach((el, i) => {
+        chips(el).forEach((c, k) => { const f = rows[i].fits[k], key = el.dataset.g + '|' + f.m.id; if (!touched.has(key)) c.checked = f.on && (replace() || !has.has(key)); });
+        if (!touched.has(el.dataset.g)) $('[data-pick]', el).checked = chips(el).some((c) => c.checked);
+      });
+      sync();
+    };
+    rowEls.forEach((el, i) => {
+      const p = $('[data-pick]', el);
+      // ticking a playlist with nothing ticked in it ticks its suggestions
+      p.addEventListener('change', () => { touched.add(el.dataset.g); if (p.checked && !chips(el).some((c) => c.checked)) { chips(el).forEach((c, k) => { c.checked = rows[i].fits[k].on; }); summary(); } });
+      chips(el).forEach((c) => { c.onchange = () => { touched.add(el.dataset.g + '|' + c.dataset.m); touched.add(el.dataset.g); p.checked = chips(el).some((x) => x.checked); sync(); }; });
+    });
+    if ($('[data-all]', d)) $('[data-all]', d).addEventListener('change', () => { rowEls.forEach((el, i) => { if (el.hidden) return; touched.add(el.dataset.g); if ($('[data-pick]', el).checked && !chips(el).some((c) => c.checked)) chips(el).forEach((c, k) => { c.checked = rows[i].fits[k].on; }); }); summary(); });
+    $$('[name=mode]', d).forEach((r) => { r.onchange = defaults; });
+    for (const k of ['start', 'end']) form.elements[k + '_date'].onchange = (e) => { form.elements[k + '_time'].disabled = !e.target.value; summary(); };
+    form.elements.start_time.onchange = summary;
+    defaults();
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      if (busy) return;
+      const v = form.elements, sd = v.start_date.value || null, ed = v.end_date.value || null, st = v.start_time.value || '00:00', et = v.end_time.value || '23:59';
+      if (sd && ed && ed + ' ' + et < sd + ' ' + st) return err('תאריך הירידה לפני תאריך העלייה');
+      if (ed && ed + ' ' + et < minIL()) return err('תאריך הירידה כבר עבר');
+      const plan = picked.map((el) => ({ group: byId[el.dataset.g], items: rows.find((r) => r.group.id === el.dataset.g).fits.map((f) => f.m).filter((m) => chips(el).some((c) => c.dataset.m === m.id && c.checked)) })).filter((x) => x.items.length);
+      if (!plan.length) return;
+      const isReplace = replace();
+      err(''); busy = true;
+      const inputs = $$('input, select', d).filter((x) => !x.disabled);
+      inputs.forEach((x) => { x.disabled = true; }); ok.disabled = true;
+      const step = (t) => { $('[data-step]', d).textContent = t; };
+      try {
+        const targets = [], total = plan.reduce((x, p) => x + p.items.length, 0);
+        let k = 0;
+        for (const p of plan) {
+          const items = [];
+          for (const m of p.items) {
+            k++;
+            const w = await ensureVariant(m, p.group, (t) => step(k + '/' + total + ' · ' + t));
+            if (stop) return;
+            items.push({ media_id: m.id, variant_id: w.id });
+          }
+          targets.push({ group_id: p.group.id, items });
+        }
+        step('מפרסם...'); cancel.disabled = true;
+        const { error } = await db.rpc('smart_publish', { p_targets: targets, p_replace: isReplace, p_start_date: sd, p_start_time: st, p_end_date: ed, p_end_time: et });
+        if (error) throw error;
+        playlistChanged(plan.map((p) => p.group.id));
+        const files = new Set(plan.flatMap((p) => p.items.map((m) => m.id))).size;
+        toast(`${nGraphics(files)} ${files === 1 ? 'פורסמה' : 'פורסמו'} ${inLists(plan.length)}`, 5000);
+        done(total);
+      } catch (e2) {
+        if (stop) return;
+        console.error(e2);
+        step(''); busy = false; cancel.disabled = false; inputs.forEach((x) => { x.disabled = false; }); summary();
+        err('לא פורסם כלום: ' + ((e2 && e2.message) || e2) + '. אפשר לנסות שוב.');
+      }
+    };
+  }, 'wide');
+  if (n) route();
+}
+
+// Takes a folder's graphics off playlists: the playlists they are in, all ticked, to approve or
+// change. The graphics stay in the folder.
+async function removeFolder(folder) {
+  const cq = await allRows((a, b) => db.from('creatives').select('id,name,media_id,poster_path,file_path,kind,media!creatives_media_id_fkey!inner(folder_id),slots!inner(group_id)')
+    .eq('media.folder_id', folder.id).order('id').range(a, b)).then((data) => ({ data }), (error) => ({ error }));
+  if (fail(cq.error, 'טעינה')) return;
+  if (!cq.data.length) { toast('שום גרפיקה מהתיקייה לא נמצאת עכשיו ברשימת ניגון'); return; }
+  const ids = [...new Set(cq.data.map((c) => c.slots.group_id))];
+  const [gq, sq, aq] = await Promise.all([db.from('groups').select('*').in('id', ids).order('name'), db.from('screens').select('*').in('group_id', ids),
+    allRows((a, b) => db.from('creatives').select('id,enabled,start_date,start_time,end_date,end_time,slots!inner(group_id,enabled)').in('slots.group_id', ids).order('id').range(a, b)).then((data) => ({ data }), (error) => ({ error }))]);
+  if (fail(gq.error || sq.error || aq.error, 'טעינה')) return;
+  const mine = new Set(cq.data.map((c) => c.id)), nowAt = minIL();
+  const row = (g) => {
+    const scr = sq.data.filter((s) => s.group_id === g.id), off = offlineScreens(scr);
+    const left = aq.data.some((c) => c.slots.group_id === g.id && !mine.has(c.id) && c.enabled && c.slots.enabled && isOn(c, nowAt));
+    return listRow(g, scr, h`${cq.data.filter((c) => c.slots.group_id === g.id).map((c) => h`<span class="schip">${frame(g, thumbOf(c), 72, 44)}<span class="name">${esc(c.name)}</span></span>`).join('')}
+      ${left ? '' : '<span class="tag warn">לא יישאר ברשימה תוכן פעיל, והמסכים יהיו שחורים</span>'}
+      ${off.length ? h`<span class="tag warn">${esc(off.map(offlineText).join(', '))}</span>` : ''}`);
+  };
+  const chosen = await openDialog(h`<form method="dialog"><h2 style="margin:0">הסרת "${esc(folder.name)}" מכל המסכים</h2>
+    <div class="small muted">הגרפיקות של התיקייה יורדות מהרשימות המסומנות, ומהמסכים המחוברים תוך 2-3 דקות. הן נשארות בתיקייה שבבנק.</div>
+    ${listTools(gq.data.length)}<div class="pl-list">${gq.data.map(row).join('')}</div>
+    <div class="small warn-text" data-off hidden><b>שים לב:</b> ${OFFLINE_WARN}.</div>
+    <div class="row"><button class="primary danger-bg" value="ok"></button><button type="button" data-a="cancel">ביטול</button></div></form>`, (d, done) => {
+    const ok = $('[value=ok]', d);
+    let picked = [];
+    wireList(d, (els) => {
+      picked = els.map((el) => el.dataset.g);
+      ok.disabled = !picked.length;
+      ok.textContent = picked.length ? 'הסרה מ' + (picked.length === 1 ? 'רשימת ניגון אחת' : '-' + picked.length + ' רשימות ניגון') : 'הסרה';
+      $('[data-off]', d).hidden = !offlineScreens(sq.data.filter((s) => picked.includes(s.group_id))).length;
+    })();
+    $('[data-a=cancel]', d).onclick = () => done(null);
+    $('form', d).onsubmit = (e) => { e.preventDefault(); done(picked); };
+  }, 'wide');
+  if (!chosen || !chosen.length) return;
+  const { error } = await db.rpc('remove_creatives', { p_ids: cq.data.filter((c) => chosen.includes(c.slots.group_id)).map((c) => c.id) });
+  if (fail(error, 'הסרה')) return;
+  playlistChanged(chosen);
+  toast('התיקייה הוסרה מ' + (chosen.length === 1 ? 'רשימת ניגון אחת' : '-' + chosen.length + ' רשימות ניגון') + '. המסכים המחוברים יתעדכנו תוך 2-3 דקות', 5000);
   route();
 }
 
@@ -2256,10 +2733,12 @@ async function route() {
   const [path, query] = hash.split('?');
   const params = new URLSearchParams(query || '');
   $$('#nav a').forEach((a) => a.classList.toggle('on', path.startsWith(a.getAttribute('href')) || (a.getAttribute('href') === '#/groups' && path.startsWith('#/group/'))));
-  const m = /^#\/group\/([\w-]+)/.exec(path);
+  const m = /^#\/group\/([\w-]+)/.exec(path), br = /^#\/branches\/([\w-]+)(?:\/(\w+))?/.exec(path);
   try {
     if (path.startsWith('#/now')) await nowPage(params);
     else if (m) await groupPage(m[1]);
+    else if (br) await clientPage(br[1], br[2], params);
+    else if (path.startsWith('#/branches')) await clientsPage();
     else if (path.startsWith('#/bank')) await bankPage();
     else if (path.startsWith('#/users')) await usersPage();
     else if (path.startsWith('#/alerts')) await alertsPage();

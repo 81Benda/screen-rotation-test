@@ -4,7 +4,7 @@
   "description": "Checks for the repository. The site itself has no build step.",
   "scripts": {
     "check:es5": "node check-es5.js",
-    "test": "node --test vnnox-pages.test.mjs vnnox-players.test.mjs"
+    "test": "node --test vnnox-pages.test.mjs vnnox-players.test.mjs smart.test.mjs"
   },
   "devDependencies": {
     "acorn": "^8.14.0"

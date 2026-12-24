@@ -6,12 +6,16 @@
 // out in full: one page for each showing, for as many loops as it takes until everything is back
 // at its start. Same rules as buildCycle in player/player.js and planner in admin/admin.js.
 
+import { createHash } from 'node:crypto';
+
 export type Creative = {
-  id: string; kind: 'image' | 'video'; file_path: string; ms: number; weight: number; exclusive: boolean;
+  id: string; kind: 'image' | 'video'; file_path: string; ms: number; bytes: number; weight: number; exclusive: boolean;
   start: string | null; end: string | null; // "2026-12-24 08:30", Israel time
 };
 export type Content = { slots: { id: string; rotation: string; creatives: Creative[] }[] };
-export type Page = { name: string; type: 'VIDEO' | 'PICTURE'; ms: number; path: string };
+export type Part = { type: 'VIDEO' | 'PICTURE'; ms: number; path: string };
+// parts: the contents of a joined file (joinPages), in order
+export type Page = Part & { name: string; parts?: Part[] };
 export type Built = { pages: Page[]; loops: number; slots: number; seconds: number; shortened: boolean };
 
 // The page limit of Vnnox is not documented; an LCB2K took and played one of 300.
@@ -29,7 +33,7 @@ export function contentOf(group: any, slots: any[], creatives: any[]): Content {
     slots: slots.filter((s) => s.enabled).sort((a, b) => a.position - b.position || byAge(a, b)).map((s) => ({
       id: s.id, rotation: s.rotation,
       creatives: creatives.filter((c) => c.slot_id === s.id && c.enabled).sort(byAge).map((c) => ({
-        id: c.id, kind: c.kind, file_path: c.file_path, weight: c.weight || 1, exclusive: !!c.exclusive,
+        id: c.id, kind: c.kind, file_path: c.file_path, weight: c.weight || 1, exclusive: !!c.exclusive, bytes: Number(c.size_bytes) || 0,
         ms: Math.max(1000, Math.round(1000 * (Number(c.play_seconds) || (c.kind === 'video' && Number(c.duration) > 0 ? Number(c.duration) : group.slot_seconds || 10)))),
         start: c.start_date ? c.start_date + ' ' + hm(c.start_time, '00:00') : null,
         end: c.end_date ? c.end_date + ' ' + hm(c.end_time, '23:59') : null,
@@ -95,6 +99,62 @@ export function buildPages(content: Content, at: string, max = MAX_PAGES): Built
     throw new Error('יש ברשימה יותר מדי תכנים לתוכנית אחת ב-Vnnox (עד ' + max + ' הצגות). צריך לפצל אותה או להקטין משקלים');
   }
   return { pages, loops, slots: act.length, seconds: Math.round(pages.reduce((x, p) => x + p.ms, 0) / 1000), shortened };
+}
+
+// ---------- joined files ----------
+// A player freezes the last frame of a video for 0.4-1 second whenever the next page is another
+// file. So videos that play one after the other, with the image that comes after them, go to the
+// screens as one file (join.ts), and the only file changes left are while an image is shown,
+// where nobody sees them. A playlist with no image at all keeps one freeze, at the end of its file.
+
+export const JOINED = 'joined/';
+// The storage takes files of up to 50 MB.
+const MAX_JOINED = 45e6;
+// A rotation makes other combinations in every loop, and each one is another file to store and to
+// download. Up to this much for a playlist (or 3 times its own files, if that is more); beyond it
+// fewer contents are joined in each file.
+const MAX_ALL = 150e6;
+const STILL_BYTES = 1e6;
+
+// The name of a joined file says what is in it, so the same contents always give the same file.
+// The number at the start changes when join.ts makes files differently.
+export const joinedPath = (parts: Part[]) =>
+  JOINED + createHash('sha256').update(JSON.stringify([1, parts.map((p) => (p.type === 'VIDEO' ? [p.path] : [p.path, p.ms]))])).digest('hex').slice(0, 40) + '.mp4';
+
+// The pages with the videos joined. bytes = the size of each content's file; bad = joined files
+// that could not be made, whose contents stay on pages of their own.
+export function joinPages(pages: Page[], bytes: Map<string, number>, bad: Set<string> = new Set()): Page[] {
+  if (pages.length < 2 || !pages.some((p) => p.type === 'VIDEO')) return pages;
+  // the pages go around forever: start after an image, so that no video is last
+  const cut = pages.findLastIndex((p) => p.type === 'PICTURE') + 1;
+  const list = cut ? [...pages.slice(cut), ...pages.slice(0, cut)] : pages;
+  // an unknown size is taken as 10 Mbps, the most our videos have
+  const size = (p: Page) => (p.type === 'PICTURE' ? STILL_BYTES : bytes.get(p.path) || p.ms * 1250);
+
+  const plan = (most: number) => {
+    const out: Page[] = [], sizes = new Map<string, number>();
+    let run: Page[] = [], sum = 0;
+    const flush = () => {
+      const parts = run.map(({ type, ms, path }) => ({ type, ms, path }));
+      const path = run.length > 1 ? joinedPath(parts) : '';
+      if (!path || bad.has(path)) out.push(...run);
+      else { sizes.set(path, sum); out.push({ name: run[0].name, type: 'VIDEO', ms: parts.reduce((x, p) => x + p.ms, 0), path, parts }); }
+      run = []; sum = 0;
+    };
+    for (const p of list) {
+      if (run.length && (sum + size(p) > MAX_JOINED || run.length >= most)) flush();
+      run.push(p); sum += size(p);
+      if (p.type === 'PICTURE') flush();
+    }
+    flush();
+    return { out, total: [...sizes.values()].reduce((a, b) => a + b, 0) };
+  };
+  const own = [...new Map(list.map((p) => [p.path, size(p)])).values()].reduce((a, b) => a + b, 0);
+  for (const most of [Infinity, 6, 4, 3, 2]) {
+    const { out, total } = plan(most);
+    if (total <= Math.max(MAX_ALL, own * 3)) return out;
+  }
+  return pages;
 }
 
 // What the screens play when nothing is on air: Vnnox has no empty program, and the last ad must

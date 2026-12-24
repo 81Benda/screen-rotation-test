@@ -12,6 +12,8 @@
 //                                      shortened, problems, stale: [screens that don't have it yet]}
 //   {action: "sync", group_id, start}  sends it now to the screens that don't have it, and tries
 //                                      again where it failed. start: true makes the playlist live
+//   {action: "join", path, parts}      (x-cron-key only; this function calls itself) makes one file
+//                                      out of contents that play one after the other
 //   {action: "screenshot", screen_id}  asks the player for a picture of its screen
 // POST ?pub=<publication>&t=<token> or ?shot=<screen>&t=<token>: reports from Vnnox.
 //
@@ -19,7 +21,9 @@
 import { createHash } from 'node:crypto';
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { listPlayers, type Player, request, snKey } from '../vnnox-status/vnnox.ts';
-import { BLACK, BLACK_PAGE, buildPages, contentOf, minIL, type Page, programBody, readProgress } from './pages.ts';
+import { JoinError, joinTracks, readMp4, stillTrack } from './join.ts';
+import { decodeImage, encodeStill } from './still.ts';
+import { BLACK, BLACK_PAGE, buildPages, contentOf, joinedPath, joinPages, minIL, type Page, type Part, programBody, readProgress } from './pages.ts';
 
 const cors = {
   'Access-Control-Allow-Origin': '*',
@@ -70,12 +74,15 @@ async function loadPlaylist(groupId: string) {
   if (wrong.length) problems.push((wrong.length === 1 ? 'קובץ אחד לא מותאם' : wrong.length + ' קבצים לא מותאמים') + ' לגודל הרשימה. צריך ללחוץ "התאמת הכל"');
   let built = { pages: [] as Page[], loops: 0, slots: 0, seconds: 0, shortened: false };
   const content = contentOf(group, slots, creatives), now = Date.now();
-  const orBlack = (list: Page[]) => (list.length ? list : [BLACK_PAGE]);
+  const bytes = new Map(content.slots.flatMap((s) => s.creatives.map((c) => [c.file_path, c.bytes] as const)));
+  const bad = new Set((await ok(db.from('vnnox_joined').select('file_path').not('error', 'is', null)) as Row[]).map((x) => x.file_path as string));
+  // the pages as they are sent: videos joined, or black when nothing is on air
+  const final = (list: Page[]) => (list.length ? joinPages(list, bytes, bad) : [BLACK_PAGE]);
   try { built = buildPages(content, minIL(now)); } catch (e) { problems.push(e instanceof Error ? e.message : String(e)); }
-  const pages = orBlack(built.pages);
+  const pages = final(built.pages);
   // The key this same content had a minute ago: when it is the one of the last check, nobody
   // edited anything, and only the clock changed what is on air.
-  const keyBefore = () => { try { return sha(orBlack(buildPages(content, minIL(now - 60000)).pages)); } catch { return null; } };
+  const keyBefore = () => { try { return sha(final(buildPages(content, minIL(now - 60000)).pages)); } catch { return null; } };
   return { group, built, pages, key: sha(pages), keyBefore, empty: !built.pages.length, problems };
 }
 
@@ -106,6 +113,85 @@ async function filesOf(paths: string[]) {
   };
   await Promise.all([work(), work(), work(), work()]);
   return files;
+}
+
+// ---------- joined files (joinPages in pages.ts) ----------
+
+const HOUR = 3600000;
+const MAKE_MS = 100000; // the function may run 150 seconds
+
+// Makes one joined file. It runs in a call of its own, because every call may use 2 seconds of
+// processor time and 256 MB. A JoinError is written down, and those contents are not joined.
+async function join(path: string, parts: Part[]) {
+  try {
+    const tracks = [];
+    for (const p of parts) {
+      const res = await fetch(`${base}/storage/v1/object/public/media/${p.path.split('/').map(encodeURIComponent).join('/')}`);
+      if (!res.ok) throw new Error(`קובץ לא נמצא באחסון (${res.status}): ${p.path}`);
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (p.type === 'VIDEO') { tracks.push(readMp4(buf)); continue; }
+      const im = decodeImage(buf);
+      tracks.push(await stillTrack(im.rgba, im.width, im.height, p.ms, encodeStill));
+    }
+    const { chunks, size } = joinTracks(tracks);
+    const md5 = createHash('md5');
+    for (const c of chunks) md5.update(c);
+    await ok(db.storage.from('media').upload(path, new Blob(chunks as BlobPart[], { type: 'video/mp4' }), { contentType: 'video/mp4', cacheControl: '31536000', upsert: true }));
+    await ok(db.from('vnnox_files').upsert({ file_path: path, md5: md5.digest('hex'), size_bytes: size }));
+    await ok(db.from('vnnox_joined').upsert({ file_path: path, error: null, used_at: new Date().toISOString() }));
+    return { ok: true, size };
+  } catch (e) {
+    if (!(e instanceof JoinError)) throw e;
+    await ok(db.from('vnnox_joined').upsert({ file_path: path, error: e.message, used_at: new Date().toISOString() }));
+    return { ok: false, error: e.message };
+  }
+}
+
+// Makes the joined files of a program that don't exist yet. false = some can't be made, and the
+// pages must be built again without them.
+async function makeJoined(pages: Page[]) {
+  const all = new Map(pages.filter((p) => p.parts).map((p) => [p.path, p.parts!]));
+  if (!all.size) return true;
+  const have = new Set<string>();
+  const names = [...all.keys()], started = Date.now();
+  for (let i = 0; i < names.length; i += 100) {
+    for (const f of await ok(db.from('vnnox_files').select('file_path').in('file_path', names.slice(i, i + 100))) as Row[]) have.add(f.file_path);
+  }
+  const cronKey = await ok(db.rpc('vnnox_cron_key')) as string;
+  let good = true;
+  for (const [path, parts] of all) {
+    if (have.has(path)) continue;
+    // the ones that are ready stay, and the next minute goes on from here
+    if (Date.now() - started > MAKE_MS) throw new Error('הכנת הקבצים למסכים עוד לא הסתיימה. היא תמשיך לבד בדקה הבאה');
+    const res = await fetch(`${base}/functions/v1/vnnox-publish`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-cron-key': cronKey }, body: JSON.stringify({ action: 'join', path, parts }),
+    });
+    const out = await res.json().catch(() => null);
+    if (out?.ok) continue;
+    // 546 = the call went over its processor time or memory, and would again
+    if (res.status === 546) await ok(db.from('vnnox_joined').upsert({ file_path: path, error: 'הקובץ המחובר כבד מדי להכנה', used_at: new Date().toISOString() }));
+    else if (!res.ok) throw new Error('הכנת קובץ למסכים נכשלה: ' + (out?.error ?? res.status));
+    good = false;
+  }
+  return good;
+}
+
+// Notes which joined files are in use, and deletes those that no playlist used for a day. (If one
+// is needed again, it is made again.) A failure is remembered for a month: the files don't change.
+async function keepJoined(pages: Page[]) {
+  const names = [...new Set(pages.filter((p) => p.parts).map((p) => p.path))];
+  for (let i = 0; i < names.length; i += 100) {
+    await ok(db.from('vnnox_joined').update({ used_at: new Date().toISOString() }).in('file_path', names.slice(i, i + 100)).lt('used_at', new Date(Date.now() - HOUR).toISOString()));
+  }
+}
+async function dropJoined() {
+  const ago = (h: number) => new Date(Date.now() - h * HOUR).toISOString();
+  await ok(db.from('vnnox_joined').delete().not('error', 'is', null).lt('used_at', ago(24 * 30)));
+  const old = (await ok(db.from('vnnox_joined').select('file_path').is('error', null).lt('used_at', ago(24)).limit(50)) as Row[]).map((x) => x.file_path as string);
+  if (!old.length) return;
+  await ok(db.storage.from('media').remove(old));
+  await ok(db.from('vnnox_files').delete().in('file_path', old));
+  await ok(db.from('vnnox_joined').delete().in('file_path', old));
 }
 
 const setScreens = (ids: string[], row: Row) => (ids.length ? ok(db.from('screens').update(row).in('id', ids)) : Promise.resolve(null));
@@ -164,12 +250,13 @@ async function sync(groupId: string, now: boolean, all: boolean, getPlayers: () 
   if (!mine.length) { if (now) throw new Problem('עדכון של הרשימה הזו כבר רץ. נסה שוב בעוד דקה'); return none; }
   const done: Row = { live_lock: null };
   try {
-    const { group, pages, key, keyBefore, problems } = await loadPlaylist(groupId);
+    let { group, pages, key, keyBefore, problems } = await loadPlaylist(groupId);
     done.live_problem = problems.length ? problems.join('. ') : null;
     if (problems.length) { if (now) throw new Problem(done.live_problem); return none; }
     // Every program starts over from its first page, so a change is sent only when a minute
     // passed with no other change. A start or end time that arrived is sent at once.
     done.live_key = key;
+    await keepJoined(pages);
     if (!now && group.live_key !== key && group.live_key !== keyBefore()) return none;
     const screens = await ok(db.from('screens').select('id,vnnox_sn,publish_state,publish_at,vnnox_publications(pages_key)')
       .eq('group_id', groupId).not('vnnox_sn', 'is', null)) as Row[];
@@ -180,7 +267,14 @@ async function sync(groupId: string, now: boolean, all: boolean, getPlayers: () 
     // offline screens that already wait keep waiting
     const online = new Set(players.filter((x) => x.online).map((x) => snKey(x.sn)));
     due = due.filter((s) => all || s.publish_state !== 'waiting' || online.has(snKey(s.vnnox_sn)));
-    return due.length ? await send(groupId, pages, key, due, players) : none;
+    if (!due.length) return none;
+    if (!await makeJoined(pages)) {
+      ({ pages, key } = await loadPlaylist(groupId));
+      done.live_key = key;
+      // what fails here too is left out the next minute
+      if (!await makeJoined(pages)) throw new Error('הכנת הקבצים למסכים נכשלה');
+    }
+    return await send(groupId, pages, key, due, players);
   } finally {
     await ok(db.from('groups').update(done).eq('id', groupId));
   }
@@ -193,6 +287,7 @@ async function tick() {
   for (const g of await ok(db.from('groups').select('id').eq('live', true)) as Row[]) {
     try { out[g.id] = await sync(g.id, false, false, players); } catch (e) { out[g.id] = e instanceof Error ? e.message : String(e); console.error('tick', g.id, e); }
   }
+  try { await dropJoined(); } catch (e) { console.error('dropJoined', e); }
   await ok(db.rpc('vnnox_prune')); // versions that no screen has any more, older than a month
   return { ok: true, playlists: out };
 }
@@ -229,6 +324,12 @@ Deno.serve(async (req) => {
     const cronKey = req.headers.get('x-cron-key');
     const server = !!cronKey && cronKey === await ok(db.rpc('vnnox_cron_key'));
     if (b.action === 'tick') return server ? json(await tick()) : json({ error: 'forbidden' }, 403);
+
+    if (b.action === 'join') {
+      if (!server) return json({ error: 'forbidden' }, 403);
+      if (!Array.isArray(b.parts) || b.path !== joinedPath(b.parts)) return json({ error: 'bad path' }, 400);
+      return json(await join(b.path, b.parts));
+    }
 
     if (!server) {
       const caller = createClient(base, Deno.env.get('SUPABASE_ANON_KEY')!, {

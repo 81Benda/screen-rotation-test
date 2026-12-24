@@ -507,8 +507,8 @@ select cron.schedule('check-outages', '*/5 * * * *', 'select public.check_outage
 -- =====================================================================================
 
 -- A file made from a bank graphic for one playlist size and fit: images drawn at exactly the
--- playlist's size; videos in the playlist's shape, at most 1,166,400 pixels per frame (as
--- 1440x810), 25 fps, H.264 Baseline, no sound. Playlists of the same size and fit share it.
+-- playlist's size; videos in the playlist's shape and size, H.264, up to 30 fps, no sound (see
+-- quality in v13). Playlists of the same size and fit share it.
 -- The bank keeps the original (media.file_path); the screens play the variant.
 create table if not exists public.media_variants (
   id uuid primary key default gen_random_uuid(),
@@ -969,3 +969,14 @@ alter table public.screens alter column group_id drop not null;
 alter table public.screens drop constraint if exists screens_group_id_fkey;
 alter table public.screens add constraint screens_group_id_fkey
   foreign key (group_id) references public.groups(id) on delete set null;
+
+-- =====================================================================================
+-- v13 (PRD V0.30): videos in full quality, now that the players' own decoder plays them.
+-- =====================================================================================
+-- 1 = made before 24.12.2026 (videos: at most 1440x810, 25 fps, about 1.75 Mbps).
+-- 2 = full quality (VARIANT_QUALITY in admin/compress.js). The admin pages offer to make the old
+-- videos again. The old file keeps playing until then, also in other playlists that use it.
+alter table public.media_variants add column if not exists quality int not null default 1;
+alter table public.media_variants drop constraint if exists media_variants_media_id_width_height_fit_key;
+alter table public.media_variants drop constraint if exists media_variants_size_quality_key;
+alter table public.media_variants add constraint media_variants_size_quality_key unique (media_id, width, height, fit, quality);

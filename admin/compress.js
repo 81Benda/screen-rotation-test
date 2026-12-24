@@ -1,6 +1,5 @@
 // The files the screens play, made in the browser: a video (ffmpeg.wasm) or image for each
-// playlist size, so every graphic fits its screens and every video plays smoothly on the slow
-// screen players. See MAX_PIXELS below for the numbers.
+// playlist size, so every graphic fits its screens at full quality. See VARIANT_QUALITY below.
 import { FFmpeg } from './vendor/ffmpeg/index.js';
 import { toBlobURL } from './vendor/ffmpeg-util/index.js';
 
@@ -26,19 +25,22 @@ function getFFmpeg(onStep) {
 // Bits per second of a video file.
 export const bitrate = (sizeBytes, durationSec) => (durationSec > 0 ? (sizeBytes * 8) / durationSec : 0);
 
-// What the screen players can play smoothly. Measured on the LCB2K (Android ARM, Mali-450 MP GPU,
-// Chrome 73, 1920x1080 LCD panel), 17.12.2026: the screen draws about 40 million video pixels per
-// second. Frames decoded per second / frames dropped, H.264 Baseline 25fps:
-//   1920x1080: 18-20 / 28-35%   1600x900: 24.0-24.4 / 9-12%   1440x810: 24.6 / 5-7%   1280x720: 24.6-24.8 / 4-7%
-// The limit is pixels per second, not width or height, so a video may have at most 1,166,400
-// pixels per frame (as 1440x810), in its playlist's shape: 1920x1080 gets 1440x810, a 2560x640
-// strip 2160x540, a 480x2048 column its full size. The screen stretches it to full size.
-// Also: H.264 Baseline (no B-frames, no CABAC), at most 25 frames per second, about 0.06 bits
-// per pixel per frame (about 1.75 Mbps for 1440x810), and no sound (the screens have none).
-// For full 1080p quality, use the screen's own (VNNOX) video playback instead of this player.
-const MAX_FPS = 25;
-export const MAX_PIXELS = 1440 * 810;
-const kbpsFor = (w, h) => Math.round(Math.max(400, Math.min(3500, (w * h * MAX_FPS * 0.06) / 1000)));
+// The screens play the files with the players' own (Vnnox) hardware decoder. By their data sheets
+// H.264 goes up to 4096x2304: LCB2K 60 fps and 80 Mbps, Taurus T10 Plus 30 fps and 60 Mbps. So a
+// video keeps its playlist's full size and up to 30 frames per second, and the limits on bits are
+// there for storage and download (each screen downloads each file), not for the players.
+// Until 24.12.2026 (quality 1) videos were made for our web player, which is much slower
+// (1440x810, 25 fps, about 1.75 Mbps, Baseline without the deblocking filter): soft and blocky
+// up close. That player drops frames with these files (1080p: about 30% on an LCB2K).
+export const VARIANT_QUALITY = 2; // media_variants.quality of the files made here
+const MAX_FPS = 30;
+const MAX_PIXELS = 1920 * 1200;
+// Most bits per second in a file: 10 Mbps for 1080p, less for smaller pictures, at least 4.
+const maxKbps = (w, h) => Math.round(Math.max(4000, Math.min(11000, (w * h * 10000) / (1920 * 1080))));
+
+// Frames per second of the file made from a video: every frame up to 30, else every second (or
+// third...) one, so the time between frames stays even: 60 -> 30, 50 -> 25.
+export const targetFps = (fps) => fps / Math.max(1, Math.ceil(fps / (MAX_FPS + 1)));
 
 // The size of the video file made for a playlist: the playlist's shape, as big as the playlist,
 // but at most MAX_PIXELS and never more pixels than the original has. Even numbers (H.264).
@@ -53,22 +55,24 @@ export function videoTarget(info, size) {
 }
 
 // Must the video be encoded again for this target, or is copying its picture (without the
-// sound) enough? info: {width, height, duration, size, fps, codec}.
-// A video with more than 30 frames per second (e.g. 60fps) is always encoded, even when it is
-// light: the LCB2K decodes about 20 frames per second of 1080p60, drops the rest and the picture
-// looks frozen (KIWI 1920x1080 60fps at 2.8 Mbps, 17.12.2026).
+// sound) enough? A copy loses nothing. info: {width, height, duration, size, fps, format}.
 export function needsEncode(info, target) {
-  if (info.fps > 31) return true;
-  if (info.codec && !/^avc[13]$/.test(info.codec)) return true;
+  const f = info.format;
+  // H.264 Baseline, Main or High. Others (10 bit, 4:2:2) don't play in the players' hardware.
+  if (!f || !/^avc[13]$/.test(f.codec) || ![66, 77, 100].includes(f.profile)) return true;
+  if (!info.fps || info.fps > MAX_FPS + 1) return true;
   if (Math.abs((info.width || 0) - target.width) > 2 || Math.abs((info.height || 0) - target.height) > 2) return true;
-  return bitrate(info.size, info.duration) > kbpsFor(target.width, target.height) * 1000 * 1.35;
+  // stored lying on its side, with a "rotate" mark that a player may ignore
+  if (Math.abs(f.width - info.width) > 2 || Math.abs(f.height - info.height) > 2) return true;
+  return !(info.duration > 0) || bitrate(info.size, info.duration) > maxKbps(target.width, target.height) * 1000;
 }
 
-// The picture format of an MP4 video ("avc1" = H.264), read from the file's index. '' if unknown.
-export async function videoCodec(file) {
+// The picture format of an MP4 video, read from the file's index: {codec ("avc1" = H.264),
+// profile (H.264 only, else 0), width, height (as stored, before any rotation)}. null if unknown.
+export async function videoFormat(file) {
   try {
     const moov = await topBox(file, 'moov');
-    if (!moov) return '';
+    if (!moov) return null;
     const dv = new DataView(moov);
     for (const trak of kids(dv, 8, dv.byteLength, 'trak')) {
       const mdia = kids(dv, trak.start, trak.end, 'mdia')[0];
@@ -77,10 +81,14 @@ export async function videoCodec(file) {
       const minf = kids(dv, mdia.start, mdia.end, 'minf')[0];
       const stbl = minf && kids(dv, minf.start, minf.end, 'stbl')[0];
       const stsd = stbl && kids(dv, stbl.start, stbl.end, 'stsd')[0];
-      if (stsd && stsd.start + 16 <= stsd.end) return fourcc(dv, stsd.start + 12);
+      if (!stsd) continue;
+      const entry = stsd.start + 8, body = entry + 8; // the first sample entry, after its size and type
+      const avcC = kids(dv, body + 78, Math.min(stsd.end, entry + dv.getUint32(entry)), 'avcC')[0];
+      return { codec: fourcc(dv, entry + 4), profile: avcC ? dv.getUint8(avcC.start + 1) : 0,
+        width: dv.getUint16(body + 24), height: dv.getUint16(body + 26) };
     }
   } catch (e) { /* not an MP4 we can read */ }
-  return '';
+  return null;
 }
 
 // An image file for a playlist: drawn at exactly its size, the way the playlist shows a graphic
@@ -108,7 +116,7 @@ export async function makeImage(file, info, target) {
     g.drawImage(bmp, (c.width - w) / 2, (c.height - h) / 2, w, h);
   }
   const type = png ? 'image/png' : 'image/jpeg';
-  const blob = await new Promise((resolve) => c.toBlob(resolve, type, 0.9));
+  const blob = await new Promise((resolve) => c.toBlob(resolve, type, 0.95));
   if (!blob) throw new Error('יצירת התמונה נכשלה');
   return new File([blob], file.name.replace(/\.[^.]+$/, '') + (png ? '.png' : '.jpg'), { type });
 }
@@ -178,7 +186,7 @@ async function topBox(file, type) {
 let queue = Promise.resolve();
 let jobNo = 0, busy = 0;
 // The video file for a playlist: MP4, no sound, H.264. target: {width, height, fit} of the
-// playlist. Encoded again (videoTarget size, 25 fps, Baseline) when needsEncode says so;
+// playlist. Encoded again (videoTarget size, up to 30 fps) when needsEncode says so;
 // otherwise only the sound is taken out (quick, the picture is copied as is).
 export function makeVideo(file, info, target, onStep) {
   if (busy++ && onStep) onStep('ממתין שהסרטון הקודם יסתיים...');
@@ -193,28 +201,29 @@ async function makeOne(file, info, target, onStep) {
   const job = ++jobNo;
   const { width: w, height: h } = videoTarget(info, target);
   const encode = needsEncode(info, { width: w, height: h });
-  const kbps = kbpsFor(w, h);
+  const kbps = maxKbps(w, h);
   const onProgress = ({ progress }) => {
-    if (encode && progress >= 0 && progress <= 1) onStep && onStep('מכווץ סרטון ' + Math.round(progress * 100) + '% (זה לוקח בערך פי 3-10 מאורך הסרטון)');
+    if (encode && progress >= 0 && progress <= 1) onStep && onStep('מכין סרטון ' + Math.round(progress * 100) + '% (זה לוקח בערך פי 3-10 מאורך הסרטון)');
   };
   ff.on('progress', onProgress);
   const outName = 'out' + job + '.mp4';
   const inName = 'in' + job + '.' + ((file.name.split('.').pop() || 'mp4').toLowerCase());
   // fill = stretched to the playlist's shape, contain = black margins, cover = cropped
   const fit = {
-    fill: `scale=${w}:${h}:flags=bicubic`,
-    contain: `scale=${w}:${h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black`,
-    cover: `scale=${w}:${h}:force_original_aspect_ratio=increase:flags=bicubic,crop=${w}:${h}`,
-  }[target.fit] || `scale=${w}:${h}:flags=bicubic`;
+    fill: `scale=${w}:${h}:flags=lanczos`,
+    contain: `scale=${w}:${h}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black`,
+    cover: `scale=${w}:${h}:force_original_aspect_ratio=increase:flags=lanczos,crop=${w}:${h}`,
+  }[target.fit] || `scale=${w}:${h}:flags=lanczos`;
   try {
     await ff.writeFile(inName, new Uint8Array(await file.arrayBuffer()));
-    onStep && onStep(encode ? 'מכווץ סרטון...' : 'מסיר את הסאונד...');
+    onStep && onStep(encode ? 'מכין סרטון...' : 'מסיר את הסאונד...');
     const code = await ff.exec(encode ? [
       '-i', inName,
       '-vf', fit + ',setsar=1,format=yuv420p',
-      '-fpsmax', String(MAX_FPS),
-      '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'fastdecode', '-profile:v', 'baseline', '-level', w * h > 1280 * 720 ? '4.0' : '3.1',
-      '-b:v', kbps + 'k', '-maxrate', Math.round(kbps * 1.3) + 'k', '-bufsize', kbps * 2 + 'k',
+      ...(info.fps ? ['-r', String(targetFps(info.fps))] : ['-fpsmax', String(MAX_FPS)]),
+      // constant quality (18 = no visible loss), and the bits it takes up to the limit
+      '-c:v', 'libx264', '-preset', 'veryfast', '-profile:v', 'high', '-crf', '18',
+      '-maxrate', kbps + 'k', '-bufsize', kbps * 2 + 'k',
       '-g', '50', '-an', '-movflags', '+faststart',
       outName,
     ] : ['-i', inName, '-map', '0:v:0', '-c:v', 'copy', '-an', '-movflags', '+faststart', outName]);

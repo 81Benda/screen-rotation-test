@@ -12,7 +12,7 @@
 // (POST /v2/player/current/online-status also exists, but one serial number that is not in
 // the account fails the whole request, so the list is used instead.)
 
-export type Player = { sn: string; name: string; product: string; online: boolean; lastOnline: string | null };
+export type Player = { id: string; sn: string; name: string; product: string; online: boolean; lastOnline: string | null };
 
 const hex = (buf: ArrayBuffer) => Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -47,6 +47,7 @@ export function readPlayers(rows: any[], now = Date.now()): Player[] {
   return rows.filter((p) => p && typeof p === 'object').map((p) => {
     const w = wallMs(p.lastOnlineTime);
     return {
+      id: String(p.playerId ?? ''),
       sn: String(p.sn ?? '').trim(),
       name: String(p.name ?? ''),
       product: String(p.productName ?? ''),
@@ -65,8 +66,12 @@ export function apiError(body: any): string | null {
   return String(body.msg ?? body.message ?? body.errorMsg ?? 'VNNOX error ' + code);
 }
 
-async function get(host: string, appKey: string, appSecret: string, path: string) {
-  const res = await fetch(`https://${host}${path}`, { headers: await signHeaders(appKey, appSecret) });
+// One request: GET, or POST when there is a body. Throws on an error answer.
+export async function request(host: string, appKey: string, appSecret: string, path: string, payload?: unknown) {
+  const res = await fetch(`https://${host}${path}`, {
+    headers: await signHeaders(appKey, appSecret),
+    ...(payload === undefined ? {} : { method: 'POST', body: JSON.stringify(payload) }),
+  });
   const text = await res.text();
   let body: any = null;
   try { body = JSON.parse(text); } catch { /* not JSON */ }
@@ -79,7 +84,7 @@ async function get(host: string, appKey: string, appSecret: string, path: string
 export async function listPlayers(host: string, appKey: string, appSecret: string): Promise<Player[]> {
   const rows: any[] = [];
   for (let start = 0; start < 20000; start += 100) {
-    const body = await get(host, appKey, appSecret, `/v2/player/list?start=${start}&count=100`);
+    const body = await request(host, appKey, appSecret, `/v2/player/list?start=${start}&count=100`);
     const page = Array.isArray(body?.rows) ? body.rows : [];
     rows.push(...page);
     if (page.length < 100 || rows.length >= Number(body?.total ?? 0)) break;

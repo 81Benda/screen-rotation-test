@@ -3,7 +3,8 @@
   "private": true,
   "description": "Checks for the repository. The site itself has no build step.",
   "scripts": {
-    "check:es5": "node check-es5.js"
+    "check:es5": "node check-es5.js",
+    "test": "node --test vnnox-pages.test.mjs"
   },
   "devDependencies": {
     "acorn": "^8.14.0"

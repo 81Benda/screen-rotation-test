@@ -1,0 +1,75 @@
+// Run: npm --prefix tools test
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { contentOf, buildPages, minIL, readProgress, programBody } from '../supabase/functions/vnnox-publish/pages.ts';
+
+const AT = '2026-12-24 10:00';
+let n = 0;
+const slot = (id, extra = {}) => ({ id, position: ++n, enabled: true, rotation: 'equal', created_at: '1', ...extra });
+const cr = (slot_id, name, extra = {}) => ({ id: name, slot_id, kind: 'image', file_path: name, enabled: true, created_at: String(++n).padStart(5, '0'), weight: 1, ...extra });
+const G = { slot_seconds: 10 };
+const paths = (slots, crs, at = AT, max) => buildPages(contentOf(G, slots, crs), at, max).pages.map((p) => p.path).join(' ');
+
+test('a slot with two creatives plays the next one each loop', () => {
+  assert.equal(paths([slot('s1'), slot('s2'), slot('s3')], [cr('s1', 'castro'), cr('s2', 'kiwi'), cr('s2', 'bars'), cr('s3', 'hod')]),
+    'castro kiwi hod castro bars hod');
+});
+test('rotations of 2 and 3 come back together after 6 loops', () => {
+  const b = buildPages(contentOf(G, [slot('a'), slot('b')], [cr('a', '1'), cr('a', '2'), cr('b', 'x'), cr('b', 'y'), cr('b', 'z')]), AT);
+  assert.equal(b.loops, 6); assert.equal(b.pages.length, 12); assert.equal(b.seconds, 120); assert.equal(b.shortened, false);
+});
+test('weights', () => {
+  assert.equal(paths([slot('a', { rotation: 'weighted' })], [cr('a', 'x', { weight: 3 }), cr('a', 'y')]), 'x x y x');
+});
+test('slots play by position, creatives by age', () => {
+  assert.equal(paths([slot('a', { position: 2 }), slot('b', { position: 1 })], [cr('a', 'late', { created_at: '2' }), cr('a', 'early', { created_at: '1' }), cr('b', 'first')]),
+    'first early first late');
+});
+test('dates and hours, to the end of the last minute', () => {
+  const s = [slot('a')], c = [cr('a', 'x', { start_date: '2026-12-24', start_time: '10:00:00', end_date: '2026-12-24', end_time: '12:30:00' }), cr('a', 'y')];
+  assert.equal(paths(s, c, '2026-12-24 09:59'), 'y');
+  assert.equal(paths(s, c, '2026-12-24 10:00'), 'x y');
+  assert.equal(paths(s, c, '2026-12-24 12:30'), 'x y');
+  assert.equal(paths(s, c, '2026-12-24 12:31'), 'y');
+});
+test('an exclusive creative plays alone on its dates only', () => {
+  const s = [slot('a')], c = [cr('a', 'x'), cr('a', 'solo', { exclusive: true, start_date: '2026-12-25', end_date: '2026-12-26' })];
+  assert.equal(paths(s, c), 'x');
+  assert.equal(paths(s, c, '2026-12-25 00:00'), 'solo');
+});
+test('switched off slots and creatives, and empty slots, are left out', () => {
+  assert.equal(paths([slot('a', { enabled: false }), slot('b'), slot('c')], [cr('a', 'x'), cr('b', 'y'), cr('b', 'z', { enabled: false })]), 'y');
+});
+test('nothing on air: no pages', () => {
+  assert.deepEqual(buildPages(contentOf(G, [slot('a')], [cr('a', 'x', { end_date: '2026-12-01' })]), AT).pages, []);
+});
+test('play time: own, else the video length, else the playlist default', () => {
+  const b = buildPages(contentOf(G, [slot('a'), slot('b'), slot('c')], [cr('a', 'x', { play_seconds: 7.5 }), cr('b', 'v', { kind: 'video', duration: 19.08 }), cr('c', 'i')]), AT);
+  assert.deepEqual(b.pages.map((p) => [p.type, p.ms]), [['PICTURE', 7500], ['VIDEO', 19080], ['PICTURE', 10000]]);
+});
+test('a long rotation is shortened, and every creative still plays', () => {
+  const s = ['a', 'b', 'c'].map((x) => slot(x)), c = [];
+  s.forEach((x, i) => { for (let k = 0; k < [7, 9, 11][i]; k++) c.push(cr(x.id, x.id + k)); });
+  const b = buildPages(contentOf(G, s, c), AT);
+  assert.equal(b.shortened, true);
+  assert.ok(b.pages.length <= 200);
+  assert.equal(b.pages.length, b.loops * 3);
+  assert.equal(new Set(b.pages.map((p) => p.path)).size, 27);
+});
+test('too much for one program is refused, not cut silently', () => {
+  const c = Array.from({ length: 12 }, (_, i) => cr('a', 'x' + i));
+  assert.throws(() => buildPages(contentOf(G, [slot('a')], c), AT, 10));
+});
+test('Israel time, winter and summer', () => {
+  assert.equal(minIL(Date.parse('2026-12-23T22:00:00Z')), '2026-12-24 00:00');
+  assert.equal(minIL(Date.parse('2026-07-01T21:30:00Z')), '2026-07-02 00:30');
+});
+test('download reports', () => {
+  assert.deepEqual(readProgress({ playerId: 'p', precess: '0.5', status: 0 }), { playerId: 'p', progress: 0.5, error: null });
+  assert.equal(readProgress({ playerId: 'p', precess: '0.2', status: 1001 }).error, 'הורדת הקבצים נכשלה');
+  assert.equal(readProgress({}), null);
+});
+test('program body', () => {
+  const b = programBody(['p'], [{ name: 'n', type: 'VIDEO', ms: 5000, path: 'f' }], new Map([['f', { url: 'u', md5: 'm', size: 3 }]]), 'cb');
+  assert.deepEqual(b.pages[0].widgets[0], { name: 'n', type: 'VIDEO', zIndex: 1, duration: 5000, url: 'u', md5: 'm', size: 3, layout: { x: '0%', y: '0%', width: '100%', height: '100%' } });
+});

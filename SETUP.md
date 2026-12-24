@@ -105,6 +105,25 @@
 
 מריצים שוב את כל `db/schema.sql` ב-SQL Editor. הקובץ רק מוסיף: לכל קריאייטיב קיים נקבעות 00:00 ו-23:59, כך שאין שינוי במה שמתנגן. בקריאייטיב, תחת "זמנים ותאריכים", יש עכשיו "משעה" ו"עד שעה". נגן p1.14 מכיר את השעות. נגן ישן מתעלם מהן ועובד לפי ימים שלמים, עד שהדף נטען מחדש (Vnnox טוען כל שעה).
 
+### עדכון לגרסה 9 (רשימה פעילה: ניגון ישיר ב-Vnnox, PRD V0.22)
+
+1. מריצים שוב את כל `db/schema.sql` ב-SQL Editor. הקובץ רק מוסיף, ואף רשימה לא מופעלת לבד.
+2. מעלים את הפונקציה. היא משתמשת באותם מפתחות של `vnnox-status`, ובודקת בעצמה מי קורא לה:
+   ```bash
+   supabase functions deploy vnnox-publish --no-verify-jwt
+   ```
+3. מפעילים את התוסף `pg_net` (**Database** > **Extensions**), ומריצים ב-SQL Editor (עם כתובת הפרויקט). בלי זה שינויים ברשימה לא יגיעו למסכים לבד:
+   ```sql
+   select cron.schedule('vnnox-publish', '* * * * *', $$
+     select net.http_post(
+       url := 'https://<project>.supabase.co/functions/v1/vnnox-publish',
+       headers := jsonb_build_object('Content-Type', 'application/json', 'x-cron-key', public.vnnox_cron_key()),
+       body := '{"action": "tick"}'::jsonb, timeout_milliseconds := 60000)
+     where exists (select 1 from public.groups where live)
+   $$);
+   ```
+4. בכל רשימה: משייכים מסכים (כל מסך מקושר לנגן שלו ב-Vnnox), ולוחצים פעם אחת "הפעלה במסכים". **זה מחליף את התוכנית שמתנגנת במסכים האלה.** במסכים כאלה לא צריך את סעיף 3 למטה.
+
 ## 3. הגדרה ב-Vnnox (פעם אחת לכל מסך)
 
 1. יוצרים תוכנית עם **עמוד אחד** ובו ווידג'ט **Webpage** על כל שטח המסך.

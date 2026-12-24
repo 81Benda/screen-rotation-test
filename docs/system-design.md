@@ -121,6 +121,20 @@ syncMedia: הורדת קבצים חסרים ל-Cache Storage, מחיקת קבצ�
 
 הסנכרון בין המסכים נשען על **שעון משותף ולא על הודעות**. כל מסך מחשב לבד את אותה תוצאה מאותו לוח זמנים ומאותו זמן. זה עובד גם בלי תקשורת, וגם אחרי טעינה מחדש של הדף.
 
+### 3.2.1 רשימה פעילה: ניגון ישיר ב-Vnnox (V0.22)
+
+```
+כל דקה: pg_cron → vnnox-publish tick → לכל רשימה עם live
+  בונה את התוכנית של עכשיו: עמוד אחד לכל הצגה, עד שכל הסלוטים חוזרים להתחלה (pages.ts)
+  key = hash. שונה מהבדיקה הקודמת? מחכה לבדיקה הבאה (השינויים עוד לא נגמרו)
+  מסכים שיש להם key אחר, שחיכו לתקשורת וחזרו, או שנכשלו לפני 30 דקות → שליחה ל-Vnnox
+Vnnox → הנגן מוריד רק קבצים חדשים, ישר מ-Storage → דיווחי התקדמות → screens.publish_state
+```
+
+- אין מעקב אחרי "מה השתנה": משווים את התוצאה הרצויה למה שנשלח. לכן כל דרך שינוי (בנק, שיבוץ משותף, תאריך שהגיע) נתפסת.
+- התאריכים מחושבים בשרת ולא בעמודים של Vnnox: עמוד עם שעות פועל לפי השעון של הנגן, ובמסך הבדיקה הוא מקדים ב-6 שעות (נבדק).
+- נבדק על LCB2K: קובץ אחד שהשתנה גורם להורדה שלו בלבד.
+
 ### 3.3 מצב מסכים, דופק ונפילות
 
 ```
@@ -148,6 +162,8 @@ groups (רשימת ניגון: שם, width×height, fit, slot_seconds)
   │            └── variant_id ─► media_variants (media_id, width×height, fit → file_path)
   └── profile_groups ◄── profiles (role admin/sales, blocked) ◄── auth.users
 alert_settings (שורה אחת)
+groups.live ──► vnnox_publications (pages_key, token: גרסה אחת של הרשימה שנשלחה) ◄── screens.publish_id
+vnnox_files (file_path → md5, גודל)
 ```
 
 | החלטה | למה |
@@ -168,6 +184,7 @@ alert_settings (שורה אחת)
 | PostgREST (`/rest/v1/*`) | ממשק הניהול | JWT + RLS: `is_admin()` לכתיבה, `my_group_ids()` לקריאה של מנהל לקוח | טבלאות ישירות |
 | `save_alert_settings(...)` | דף התראות | בודק `is_admin()`, שגיאת הרשאה ברורה | שורה אחת |
 | Edge Function `vnnox-status` | ממשק (מנהל או מנהל לקוח), pg_cron (service role) | המפתחות של Vnnox רק בשרת. חתימה: SHA-256 של AppSecret+Nonce+CurTime | `GET /v2/player/list` בדפים של 100 (כל הנגנים בחשבון), התאמה למסכים לפי SN. מחזיר `{checked, online, offline, missing}`. `{action:'list'}` (מנהל בלבד) מחזיר את רשימת הנגנים לבחירה בטופס המסך |
+| Edge Function `vnnox-publish` | pg_cron כל דקה (`x-cron-key`, מה-Vault), ממשק (מנהל בלבד), ודיווחים מ-Vnnox (טוקן בכתובת) | בודק לבד כל קורא, ולכן `verify_jwt` כבוי | `tick`: לכל רשימה פעילה משווה את התוכנית של עכשיו (`pages_key`) למה שיש בכל מסך, ושולח `POST /v2/player/program/normal` (עד 100 נגנים בקריאה). `check`, `sync`, `screenshot` לממשק |
 | Edge Function `whatsapp-send` | חלון "מסכים ללא תקשורת" | מנהל מערכת בלבד. המפתח של Meta רק בשרת | `{screen_ids}` → הודעת תבנית לכל מסך ומספר. מחזיר `{sent, failed, results}` |
 | Edge Function `admin-users` | דף משתמשים | בודק שהקורא מנהל, ואז משתמש ב-service role | `create / update / password / block / delete` |
 | Storage `media` | נגן (קריאה), מנהל (כתיבה) | קריאה ציבורית לפי שם אקראי; כתיבה רק ל-`is_admin()` | `bank/<uuid>.<ext>`, `cacheControl` שנה |

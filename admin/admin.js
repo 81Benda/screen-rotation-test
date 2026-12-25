@@ -8,7 +8,7 @@ import { makeVideo, makeImage, videoFormat, videoFps, VARIANT_QUALITY } from './
 
 // The admin pages' version, shown under the sidebar: raise it with every change, so it is easy
 // to see that the browser loaded the new pages (Ctrl+F5 when it did not).
-const ADMIN_VERSION = '1.35 · 24.12.2026';
+const ADMIN_VERSION = '1.36 · 25.12.2026';
 const CFG = window.ROTATION_CONFIG || {};
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -1119,7 +1119,9 @@ async function groupPage(id) {
     $$('[data-screen]').forEach((el) => {
       const s = screens.find((x) => x.id === el.dataset.screen), p = publishState(s), shot = shotOf(s);
       const late = group.live && check && check.stale.includes(s.id) && p && p.cls === 'ok';
-      $('[data-pub]', el).innerHTML = (p ? h`<div class="small"><span class="dot ${late ? 'warn' : p.cls}"></span>${esc(p.text)}${late ? ' · שינוי בדרך' : ''}</div>` : group.live && s.vnnox_sn ? '<div class="small muted">הרשימה בדרך למסך</div>' : '')
+      // scheduled changes that are already on the player, and happen with no connection too
+      const ahead = group.live && check && check.ahead && !late && s.publish_state === 'done' ? check.ahead[s.id] : 0;
+      $('[data-pub]', el).innerHTML = (p ? h`<div class="small"><span class="dot ${late ? 'warn' : p.cls}"></span>${esc(p.text)}${late ? ' · שינוי בדרך' : ''}</div>${ahead ? h`<div class="meta">${ahead === 1 ? 'ההחלפה המתוזמנת הבאה כבר במסך, ותקרה' : ahead + ' ההחלפות המתוזמנות הבאות כבר במסך, ויקרו'} בזמן גם בלי תקשורת</div>` : ''}` : group.live && s.vnnox_sn ? '<div class="small muted">הרשימה בדרך למסך</div>' : '')
         + (shot ? h`<a class="shot" href="${esc(shot)}" target="_blank" rel="noopener"><img src="${esc(shot)}" alt="צילום מסך"><span class="meta">צולם ב-${fmtDateTime(s.shot_at)}</span></a>` : '');
     });
     bar.hidden = !group.live;

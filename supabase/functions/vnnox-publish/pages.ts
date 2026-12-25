@@ -101,6 +101,124 @@ export function buildPages(content: Content, at: string, max = MAX_PAGES): Built
   return { pages, loops, slots: act.length, seconds: Math.round(pages.reduce((x, p) => x + p.ms, 0) / 1000), shortened };
 }
 
+// ---------- the changes ahead ----------
+// A program also holds what comes next: the pages of each change that is already scheduled (an
+// ad that starts, an ad that ends) are sent in advance, each with the time it is on, so the
+// change happens on time also when the player has no connection. The player goes by its own
+// clock, which may be set to another country, so every time is written in the player's clock.
+
+// What plays from one change to the next. from: null = already on.
+export type Segment = { from: number | null; h: string; pages: Page[]; bytes: number };
+// What a screen got (vnnox_publications.plan). clock: the player clock its times were written in
+export type Plan = { clock: string | null; segs: { from: number | null; h: string }[] };
+
+const MIN = 60000;
+// How far ahead changes are sent, and how much one program may hold.
+export const AHEAD_MS = 30 * 24 * 60 * MIN;
+const MAX_SEGMENTS = 40;
+export const MAX_PROGRAM_PAGES = 300;
+const MAX_AHEAD_BYTES = 300e6;
+
+const wallMs = (minute: string) => Date.parse(minute.replace(' ', 'T') + ':00Z');
+// Minutes that Israel is ahead of UTC at that moment.
+export const israelOffset = (ms: number) => Math.round((wallMs(minIL(ms)) - Math.floor(ms / MIN) * MIN) / MIN);
+
+// The moment of an Israel date and time.
+export function fromIL(minute: string): number {
+  const w = wallMs(minute), first = w - israelOffset(w) * MIN, second = w - israelOffset(first) * MIN;
+  return minIL(second) === minute ? second : first;
+}
+
+// The moments after now, in order, when something in the playlist starts or ends.
+export function changeTimes(content: Content, now: number): number[] {
+  const all = content.slots.flatMap((s) => s.creatives.flatMap((c) => [
+    ...(c.start ? [fromIL(c.start)] : []),
+    ...(c.end ? [fromIL(c.end) + MIN] : []), // on air to the end of its last minute
+  ]));
+  return [...new Set(all)].filter((t) => t > now && t <= now + AHEAD_MS).sort((a, b) => a - b);
+}
+
+// What plays now and after each change ahead. make(at) gives the pages of an Israel minute.
+// It throws when what plays now can't be built; a later change that can't be ends the list.
+export function timeline(content: Content, now: number, make: (at: string) => Omit<Segment, 'from'>): Segment[] {
+  const out: Segment[] = [{ from: null, ...make(minIL(now)) }];
+  for (const t of changeTimes(content, now)) {
+    if (out.length >= MAX_SEGMENTS) break;
+    let next;
+    try { next = make(minIL(t)); } catch { break; }
+    if (next.h !== out[out.length - 1].h) out.push({ from: t, ...next });
+  }
+  return out;
+}
+
+// How many of them go into one program: as many as fit, and only the first when the player's
+// clock is not known yet.
+export function fits(list: Segment[], clock: string | null): number {
+  if (!clock) return 1;
+  let pages = list[0].pages.length, bytes = 0, n = 1;
+  for (; n < list.length; n++) {
+    pages += list[n].pages.length; bytes += list[n].bytes;
+    if (pages > MAX_PROGRAM_PAGES || bytes > MAX_AHEAD_BYTES) break;
+  }
+  return n;
+}
+
+export const planOf = (list: Segment[], clock: string | null): Plan => ({ clock: list.length > 1 ? clock : null, segs: list.map(({ from, h }) => ({ from, h })) });
+
+// Does a screen with this plan already play what it should, now and in the changes ahead?
+export function covers(plan: Plan | null, list: Segment[], clock: string | null, now: number): boolean {
+  if (!plan) return false;
+  // the times were written for a clock that has changed since
+  if (plan.segs.length > 1 && clock && plan.clock !== clock) return false;
+  const past = plan.segs.filter((s) => s.from !== null && s.from <= now).length;
+  const left = plan.segs.slice(past);
+  return left.length >= fits(list, clock) && left.length <= list.length
+    && left.every((s, i) => s.h === list[i].h && (i === 0 || s.from === list[i].from));
+}
+
+// A player's clock: 'IL' = Israel time, summer and winter; '+480' = always 480 minutes ahead of
+// UTC. ahead: how far the player's clock was ahead of UTC (ms) when it was asked, at that moment.
+// A few seconds pass until it answers, so small differences are not a change.
+export function readClock(old: string | null, ahead: number, at: number): string {
+  const il = israelOffset(at), was = old === null ? null : old === 'IL' ? il : Number(old);
+  if (was !== null && Math.abs(ahead - was * MIN) <= 2 * MIN) return old!;
+  const zone = Math.round(ahead / (15 * MIN)) * 15;
+  const min = Math.abs(ahead - zone * MIN) <= 1.5 * MIN ? zone : Math.round(ahead / MIN);
+  return min === il ? 'IL' : (min < 0 ? '' : '+') + min;
+}
+
+// A moment as the player's clock shows it: "2026-12-24 19:00:00".
+export const playerWall = (ms: number, clock: string) =>
+  new Date(ms + (clock === 'IL' ? israelOffset(ms) : Number(clock)) * MIN).toISOString().slice(0, 19).replace('T', ' ');
+
+// When a page plays, as Vnnox takes it: dates, and hours within each of them. A stretch of a few
+// days becomes its first day, the whole days, and its last day. It starts long ago and ends far
+// ahead where there is no change, so that a player whose clock was reset still plays something.
+export function schedules(from: number | null, to: number | null, clock: string) {
+  const [d1, t1] = (from === null ? '2000-01-01 00:00:00' : playerWall(from, clock)).split(' ');
+  const [d2, t2] = (to === null ? '2099-12-31 23:59:59' : playerWall(to - 1000, clock)).split(' ');
+  const day = (d: string, n: number) => new Date(Date.parse(d + 'T00:00:00Z') + n * 24 * 60 * MIN).toISOString().slice(0, 10);
+  const row = (startDate: string, endDate: string, startTime: string, endTime: string) =>
+    ({ startDate, endDate, plans: [{ weekDays: [0, 1, 2, 3, 4, 5, 6], startTime, endTime }] });
+  if (d1 === d2) return [row(d1, d2, t1, t2)];
+  const out = [], head = t1 !== '00:00:00', tail = t2 !== '23:59:59';
+  if (head) out.push(row(d1, d1, t1, '23:59:59'));
+  const a = head ? day(d1, 1) : d1, b = tail ? day(d2, -1) : d2;
+  if (a <= b) out.push(row(a, b, '00:00:00', '23:59:59'));
+  if (tail) out.push(row(d2, d2, '00:00:00', t2));
+  return out;
+}
+
+// The pages of the whole program. With nothing ahead they have no times at all.
+export type TimedPage = Page & { schedules?: ReturnType<typeof schedules> };
+export function programPages(list: Segment[], clock: string | null): TimedPage[] {
+  if (list.length === 1 || !clock) return list[0].pages;
+  return list.flatMap((s, i) => {
+    const on = schedules(s.from, list[i + 1]?.from ?? null, clock);
+    return s.pages.map((p) => ({ ...p, name: `t${i + 1}-${p.name}`, schedules: on }));
+  });
+}
+
 // ---------- joined files ----------
 // A player freezes the last frame of a video for 0.4-1 second whenever the next page is another
 // file. So videos that play one after the other, with the image that comes after them, go to the
@@ -163,11 +281,11 @@ export const BLACK = 'system/black.png';
 export const BLACK_PAGE: Page = { name: 'black', type: 'PICTURE', ms: 60000, path: BLACK };
 
 // The body of POST /v2/player/program/normal.
-export function programBody(playerIds: string[], pages: Page[], files: Map<string, { url: string; md5: string; size: number }>, noticeUrl: string) {
+export function programBody(playerIds: string[], pages: TimedPage[], files: Map<string, { url: string; md5: string; size: number }>, noticeUrl: string) {
   return {
     playerIds, noticeUrl,
     pages: pages.map((p) => ({
-      name: p.name, repeatCount: 1,
+      name: p.name, repeatCount: 1, ...(p.schedules ? { schedules: p.schedules } : {}),
       widgets: [{ name: p.name, type: p.type, zIndex: 1, duration: p.ms, ...files.get(p.path)!, layout: { x: '0%', y: '0%', width: '100%', height: '100%' } }],
     })),
   };

@@ -1176,3 +1176,15 @@ begin
 end $$;
 revoke all on function public.drop_ended_creatives() from public, anon, authenticated;
 select cron.schedule('drop-ended-creatives', '*/5 * * * *', 'select public.drop_ended_creatives()');
+
+-- ---------------------------------------------------------------------------------------------
+-- v15 (PRD V0.33): files that vnnox-publish makes by joining contents that play one after the
+-- other (joined/ in the media bucket), so that a video doesn't freeze before the next one. A file
+-- that no playlist used for a day is deleted. error = it could not be made, and why.
+create table if not exists public.vnnox_joined (
+  file_path text primary key,
+  error text,
+  used_at timestamptz not null default now()
+);
+alter table public.vnnox_joined enable row level security;
+revoke all on public.vnnox_joined from anon, authenticated;

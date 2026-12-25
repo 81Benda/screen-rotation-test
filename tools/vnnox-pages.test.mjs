@@ -1,7 +1,7 @@
 // Run: npm --prefix tools test
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { contentOf, buildPages, minIL, readProgress, programBody } from '../supabase/functions/vnnox-publish/pages.ts';
+import { contentOf, buildPages, joinPages, minIL, readProgress, programBody } from '../supabase/functions/vnnox-publish/pages.ts';
 
 const AT = '2026-12-24 10:00';
 let n = 0;
@@ -84,4 +84,45 @@ test('download reports', () => {
 test('program body', () => {
   const b = programBody(['p'], [{ name: 'n', type: 'VIDEO', ms: 5000, path: 'f' }], new Map([['f', { url: 'u', md5: 'm', size: 3 }]]), 'cb');
   assert.deepEqual(b.pages[0].widgets[0], { name: 'n', type: 'VIDEO', zIndex: 1, duration: 5000, url: 'u', md5: 'm', size: 3, layout: { x: '0%', y: '0%', width: '100%', height: '100%' } });
+});
+
+// ---------- joined files ----------
+const MB = 1e6;
+const V = (path, ms = 10000) => ({ name: 'n', type: 'VIDEO', ms, path });
+const P = (path, ms = 10000) => ({ name: 'n', type: 'PICTURE', ms, path });
+const joined = (pages, size = 5 * MB, bad) => joinPages(pages, new Map(pages.map((p) => [p.path, size])), bad);
+const shape = (pages) => pages.map((p) => (p.parts ? '[' + p.parts.map((x) => x.path).join(' ') + ']' : p.path)).join(' ');
+
+test('videos are joined up to the image after them', () => {
+  const out = joined([V('a'), V('b'), P('1'), P('2'), V('c'), P('3')]);
+  assert.equal(shape(out), '[a b 1] 2 [c 3]');
+  assert.equal(out[0].ms, 30000); assert.equal(out[0].type, 'VIDEO'); assert.match(out[0].path, /^joined\/[0-9a-f]{40}\.mp4$/);
+});
+test('a video at the end goes around to the start', () => {
+  assert.equal(shape(joined([V('a'), P('1'), V('b')])), '[b a 1]');
+});
+test('only videos, only images, one video', () => {
+  assert.equal(shape(joined([V('a'), V('b')])), '[a b]');
+  assert.equal(shape(joined([P('1'), P('2')])), '1 2');
+  assert.equal(shape(joined([V('a')])), 'a');
+});
+test('the same contents give the same file, another length of an image gives another', () => {
+  const out = joined([V('a'), P('1'), V('a'), P('1'), V('a'), P('1', 5000)]);
+  assert.equal(out[0].path, out[1].path); assert.notEqual(out[0].path, out[2].path);
+});
+test('a joined file is never over the size limit', () => {
+  assert.equal(shape(joined([V('a'), V('b'), V('c'), P('1')], 20 * MB)), '[a b] [c 1]');
+});
+test('contents that can not be joined stay on their own pages', () => {
+  const pages = [V('a'), V('b'), P('1'), V('c'), P('2')], [first] = joined(pages);
+  assert.equal(shape(joined(pages, 5 * MB, new Set([first.path]))), 'a b 1 [c 2]');
+});
+test('many combinations: fewer contents in each file', () => {
+  // 7 slots of videos that change every loop
+  const pages = [];
+  for (let k = 0; k < 28; k++) { for (let i = 0; i < 6; i++) pages.push(V(`s${i}-${k % (i % 2 ? 4 : 7)}`)); pages.push(P('1')); }
+  const out = joined(pages, 5 * MB), files = new Map(out.filter((p) => p.parts).map((p) => [p.path, p.parts.length * 5 * MB]));
+  const total = [...files.values()].reduce((a, b) => a + b, 0), own = new Set(pages.map((p) => p.path)).size * 5 * MB;
+  assert.ok(total <= Math.max(150 * MB, own * 3 + 28 * 5 * MB), String(total / MB));
+  assert.equal(out.flatMap((p) => p.parts ?? [p]).length, pages.length);
 });

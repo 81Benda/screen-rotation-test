@@ -1,7 +1,9 @@
 // Run: npm --prefix tools test
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { contentOf, buildPages, joinPages, minIL, readProgress, programBody } from '../supabase/functions/vnnox-publish/pages.ts';
+import {
+  contentOf, buildPages, joinPages, minIL, readProgress, programBody, fromIL, israelOffset, timeline, fits, covers, planOf, readClock, schedules, programPages,
+} from '../supabase/functions/vnnox-publish/pages.ts';
 
 const AT = '2026-12-24 10:00';
 let n = 0;
@@ -84,6 +86,72 @@ test('download reports', () => {
 test('program body', () => {
   const b = programBody(['p'], [{ name: 'n', type: 'VIDEO', ms: 5000, path: 'f' }], new Map([['f', { url: 'u', md5: 'm', size: 3 }]]), 'cb');
   assert.deepEqual(b.pages[0].widgets[0], { name: 'n', type: 'VIDEO', zIndex: 1, duration: 5000, url: 'u', md5: 'm', size: 3, layout: { x: '0%', y: '0%', width: '100%', height: '100%' } });
+});
+
+// ---------- the changes ahead ----------
+const line = (slots, crs, at) => {
+  const content = contentOf(G, slots, crs);
+  return timeline(content, fromIL(at), (m) => { const { pages } = buildPages(content, m); return { pages, h: pages.map((p) => p.path).join(' ') || 'black', bytes: 1e6 }; });
+};
+const show = (list) => list.map((s) => (s.from === null ? 'now' : minIL(s.from)) + ' ' + s.h).join(' | ');
+const NEW = { start_date: '2026-12-24', start_time: '13:00:00', end_date: '2026-12-26', end_time: '20:29:00' };
+
+test('Israel time to a moment, in winter, in summer, and when the clock moves', () => {
+  for (const m of ['2026-12-24 13:00', '2026-07-01 00:00', '2027-03-26 01:59', '2027-03-26 03:00', '2026-10-25 00:59', '2026-10-25 02:00']) assert.equal(minIL(fromIL(m)), m);
+  assert.equal(fromIL('2026-12-24 13:00'), Date.parse('2026-12-24T11:00:00Z'));
+  assert.equal(israelOffset(Date.parse('2026-12-24T11:00:30Z')), 120);
+});
+test('what plays now, and after each start and end', () => {
+  assert.equal(show(line([slot('a')], [cr('a', 'x'), cr('a', 'new', NEW)], AT)), 'now x | 2026-12-24 13:00 x new | 2026-12-26 20:30 x');
+  assert.equal(show(line([slot('a')], [cr('a', 'solo', { exclusive: true, end_date: '2026-12-24' }), cr('a', 'x')], AT)), 'now solo | 2026-12-25 00:00 x');
+  assert.equal(show(line([slot('a')], [cr('a', 'x', { end_date: '2026-12-24' })], AT)), 'now x | 2026-12-25 00:00 black');
+});
+test('a change that nobody sees, one that passed and one too far ahead are left out', () => {
+  assert.equal(show(line([slot('a')], [cr('a', 'solo', { exclusive: true, end_date: '2026-12-30' }), cr('a', 'hidden', NEW)], AT)), 'now solo | 2026-12-31 00:00 black');
+  assert.equal(show(line([slot('a')], [cr('a', 'x', { start_date: '2026-12-01' }), cr('a', 'far', { start_date: '2027-06-01' })], AT)), 'now x');
+});
+test('a program holds only the changes that fit, and none before the clock is known', () => {
+  const list = line([slot('a')], [cr('a', 'x'), cr('a', 'new', NEW)], AT);
+  assert.equal(fits(list, '+480'), 3); assert.equal(fits(list, null), 1);
+  assert.equal(fits(list.map((s) => ({ ...s, pages: Array(120).fill(s.pages[0]) })), 'IL'), 2);
+  assert.equal(fits(list.map((s) => ({ ...s, bytes: 400e6 })), 'IL'), 1);
+});
+test('a screen is up to date until something it does not have', () => {
+  const s = [slot('a')], c = [cr('a', 'x'), cr('a', 'new', NEW)], list = line(s, c, AT), plan = planOf(list, '+480');
+  const at = (m, crs = c, clock = '+480', p = plan) => covers(p, line(s, crs, m), clock, fromIL(m));
+  assert.ok(at(AT)); assert.ok(at('2026-12-24 13:00')); assert.ok(at('2026-12-26 20:29')); assert.ok(at('2026-12-26 20:30')); assert.ok(at('2027-01-10 00:00'));
+  assert.ok(!at(AT, [...c, cr('a', 'more')])); // an edit
+  assert.ok(!at(AT, [c[0], { ...c[1], start_time: '14:00:00' }])); // another hour
+  assert.ok(!at('2027-01-10 00:00', [...c, cr('a', 'later', { start_date: '2027-01-12' })])); // a new change ahead
+  assert.ok(!at(AT, c, 'IL')); assert.ok(at(AT, c, null)); // the player's clock was set again / is not known
+  assert.ok(!covers(null, list, 'IL', fromIL(AT)));
+  const first = planOf(list.slice(0, 1), null);
+  assert.ok(at(AT, c, null, first)); assert.ok(!at(AT, c, '+480', first)); // the clock is known now
+});
+test("the player's clock", () => {
+  const w = Date.parse('2026-12-24T08:22:27Z'), su = Date.parse('2026-07-01T08:00:00Z'), H = 3600000;
+  assert.equal(readClock(null, 8 * H + 5000, w), '+480');
+  assert.equal(readClock(null, 2 * H + 20000, w), 'IL'); assert.equal(readClock('IL', 3 * H, su), 'IL');
+  assert.equal(readClock('IL', 2 * H, su), '+120'); assert.equal(readClock('+120', 2 * H, w), '+120');
+  assert.equal(readClock(null, 8 * H + 208000, w), '+483'); assert.equal(readClock('+483', 8 * H + 150000, w), '+483'); // a clock that is really off
+  assert.equal(readClock(null, -5 * H, w), '-300');
+});
+test('times are written in the clock of the player', () => {
+  const t = (m) => fromIL(m), flat = (l) => l.map((r) => `${r.startDate} ${r.plans[0].startTime} - ${r.endDate} ${r.plans[0].endTime}`);
+  assert.deepEqual(flat(schedules(t('2026-12-24 13:00'), t('2026-12-24 15:00'), '+480')), ['2026-12-24 19:00:00 - 2026-12-24 20:59:59']);
+  assert.deepEqual(flat(schedules(t('2026-12-24 13:00'), t('2026-12-26 20:30'), 'IL')),
+    ['2026-12-24 13:00:00 - 2026-12-24 23:59:59', '2026-12-25 00:00:00 - 2026-12-25 23:59:59', '2026-12-26 00:00:00 - 2026-12-26 20:29:59']);
+  assert.deepEqual(flat(schedules(t('2026-12-24 00:00'), t('2026-12-27 00:00'), 'IL')), ['2026-12-24 00:00:00 - 2026-12-26 23:59:59']);
+  assert.deepEqual(flat(schedules(null, t('2026-12-25 00:00'), '+480')), ['2000-01-01 00:00:00 - 2026-12-24 23:59:59', '2026-12-25 00:00:00 - 2026-12-25 05:59:59']);
+  assert.deepEqual(flat(schedules(t('2027-03-25 12:00'), null, 'IL')), ['2027-03-25 12:00:00 - 2027-03-25 23:59:59', '2027-03-26 00:00:00 - 2099-12-31 23:59:59']);
+  assert.deepEqual(flat(schedules(t('2027-03-25 12:00'), t('2027-03-26 12:00'), '+120')), ['2027-03-25 12:00:00 - 2027-03-25 23:59:59', '2027-03-26 00:00:00 - 2027-03-26 10:59:59']); // summer time in Israel only
+});
+test('the stretches of a program follow each other with no gap, and nothing ahead means no times', () => {
+  const list = line([slot('a')], [cr('a', 'x'), cr('a', 'new', NEW)], AT), pages = programPages(list, '+480');
+  assert.deepEqual(pages.map((p) => p.name), ['t1-loop1-slot1', 't2-loop1-slot1', 't2-loop2-slot1', 't3-loop1-slot1']);
+  const files = new Map(pages.map((p) => [p.path, { url: 'u', md5: 'm', size: 3 }]));
+  assert.deepEqual(programBody(['p'], pages, files, 'cb').pages[1].schedules[0], { startDate: '2026-12-24', endDate: '2026-12-24', plans: [{ weekDays: [0, 1, 2, 3, 4, 5, 6], startTime: '19:00:00', endTime: '23:59:59' }] });
+  assert.equal('schedules' in programBody(['p'], programPages(list.slice(0, 1), '+480'), files, 'cb').pages[0], false);
 });
 
 // ---------- joined files ----------

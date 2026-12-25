@@ -1188,3 +1188,14 @@ create table if not exists public.vnnox_joined (
 );
 alter table public.vnnox_joined enable row level security;
 revoke all on public.vnnox_joined from anon, authenticated;
+
+-- ---------------------------------------------------------------------------------------------
+-- v16 (PRD V0.34): scheduled changes are sent to the screens in advance, and happen on time also
+-- with no connection. plan = what the program plays now and after each change ahead, and the
+-- player clock its times are in: {clock, segs: [{from (ms), h}]}.
+alter table public.vnnox_publications add column if not exists plan jsonb;
+-- The player's clock, from Vnnox: 'IL' = Israel time, '+480' = 480 minutes ahead of UTC. null =
+-- not known yet, and the screen gets only what plays now.
+alter table public.screens add column if not exists player_clock text;
+alter table public.screens add column if not exists player_clock_at timestamptz;    -- when it was last read
+alter table public.screens add column if not exists player_clock_asked timestamptz; -- when Vnnox was last asked
